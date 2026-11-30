@@ -138,6 +138,11 @@ private:
 
     std::atomic<bool> exit_loop;
 
+    // 29 Nov 2026: imports to Paris were cut at 60 s with no status and nothing said which timer fired.
+    // h2o counts both on the event-loop thread; the metrics timer copies them here for /stats.json.
+    std::atomic<uint64_t> http1_request_timeouts{0};
+    std::atomic<uint64_t> http1_request_io_timeouts{0};
+
     std::string version;
 
     // must be a vector since order of routes entered matter
@@ -215,6 +220,12 @@ public:
     http_message_dispatcher* get_message_dispatcher() const;
 
     ReplicationState* get_replication_state() const;
+
+    // Requests h2o closed because no complete request arrived within REQ_TIMEOUT_MS (the sender was slow).
+    uint64_t get_http1_request_timeouts() const;
+
+    // Requests h2o closed because a read or write on the socket made no progress for REQ_TIMEOUT_MS.
+    uint64_t get_http1_request_io_timeouts() const;
 
     bool is_alive() const;
 
