@@ -221,10 +221,13 @@ public:
 
     ReplicationState* get_replication_state() const;
 
-    // Requests h2o closed because no complete request arrived within REQ_TIMEOUT_MS (the sender was slow).
+    // Connections (not requests) h2o closed when its request timer ran out: REQ_TIMEOUT_MS without the
+    // request's headers or its next body piece. An idle keep-alive connection closed after REQ_TIMEOUT_MS
+    // lands in this counter or the next one, so read a rise against that baseline.
     uint64_t get_http1_request_timeouts() const;
 
-    // Requests h2o closed because a read or write on the socket made no progress for REQ_TIMEOUT_MS.
+    // Connections h2o closed when its I/O timer ran out: REQ_TIMEOUT_MS without a socket read or a queued
+    // response write, also when the socket is healthy and nobody moved bytes.
     uint64_t get_http1_request_io_timeouts() const;
 
     bool is_alive() const;
