@@ -538,6 +538,9 @@ bool get_stats_json(const std::shared_ptr<http_req>& req, const std::shared_ptr<
     nlohmann::json result;
     AppMetrics::get_instance().get("requests_per_second", "latency_ms", result);
     result["pending_write_batches"] = server->get_num_queued_writes();
+    // Totals since this process started, refreshed with the other stats every 10 s.
+    result["http1_request_timeouts_total"] = server->get_http1_request_timeouts();
+    result["http1_request_io_timeouts_total"] = server->get_http1_request_io_timeouts();
 
     res->set_body(200, result.dump(2));
     return true;

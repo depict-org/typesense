@@ -69,6 +69,9 @@ void HttpServer::on_metrics_refresh_timeout(h2o_timer_t *entry) {
 
     HttpServer *hs = static_cast<HttpServer*>(custom_timer->data);
 
+    hs->http1_request_timeouts = hs->ctx.http1.events.request_timeouts;
+    hs->http1_request_io_timeouts = hs->ctx.http1.events.request_io_timeouts;
+
     // link the timer for the next cycle
     h2o_timer_link(
         hs->ctx.loop,
@@ -1250,6 +1253,14 @@ bool HttpServer::initialize_ssl_ctx(const char *cert_file, const char *key_file,
 
 void HttpServer::persist_applying_index() {
     return replication_state->persist_applying_index();
+}
+
+uint64_t HttpServer::get_http1_request_timeouts() const {
+    return http1_request_timeouts;
+}
+
+uint64_t HttpServer::get_http1_request_io_timeouts() const {
+    return http1_request_io_timeouts;
 }
 
 int64_t HttpServer::get_num_queued_writes() {
