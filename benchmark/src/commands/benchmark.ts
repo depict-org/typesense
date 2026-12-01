@@ -24,6 +24,7 @@ import { K6Benchmarks } from "@/services/k6";
 import { ReproductionService } from "@/services/reproduction";
 import { TypesenseProcessManager } from "@/services/typesense-process";
 import { delay } from "@/utils/base";
+import { exceedsSearchBenchmarkThreshold } from "@/utils/benchmark";
 import { toErrorWithMessage } from "@/utils/error";
 import { logger, LogLevel } from "@/utils/logger";
 import { dirName, findRoot } from "@/utils/package-info";
@@ -342,7 +343,7 @@ class Benchmarks {
     const { searchResults } = results;
     const failingBenchmarks = searchResults.filter((row) => {
       const threshold = this.percentagesForFailure[row.scenario][`${row.vus}vu`];
-      return row.percentageChange > threshold.percentage && row.newValue > row.oldValue + threshold.milliseconds;
+      return exceedsSearchBenchmarkThreshold(row, threshold);
     });
     const passingBenchmarks = searchResults.filter((row) => !failingBenchmarks.includes(row));
 
