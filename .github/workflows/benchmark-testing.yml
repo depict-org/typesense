@@ -101,18 +101,7 @@ jobs:
           chmod +x ./current-binary/typesense-server
           chmod +x ./base-binary/typesense-server
 
-      # Download previous benchmark data
-      - name: Download previous benchmark data
-        uses: dawidd6/action-download-artifact@v2
-        with:
-          name: benchmark-data
-          workflow: benchmark-testing.yml
-          path: ./benchmark/influxdb-data
-          search_artifacts: true
-          workflow_conclusion: ""
-        continue-on-error: true
-
-      # Prepare InfluxDB
+      # Start with fresh InfluxDB data so both binaries are measured in this job on this runner.
       - name: Prepare data directory
         working-directory: benchmark
         run: |
@@ -160,25 +149,7 @@ jobs:
           ./dist/index.js benchmark \
             --binaries $(pwd)/../base-binary/typesense-server $(pwd)/../current-binary/typesense-server -c ${{ steps.get-runs.outputs.previous_sha }} ${{ steps.get-runs.outputs.latest_sha }} -d $(pwd)/benchmark-workdir  -y -v  --duration 1m
 
-      # Fix permissions and save data
-      - name: Fix permissions for artifact upload
-        if: always()
-        working-directory: benchmark
-        run: |
-          sudo chown -R $USER:$USER ./influxdb-data
-          sudo find ./influxdb-data -type d -exec chmod 755 {} \;
-          sudo find ./influxdb-data -type f -exec chmod 644 {} \;
-
-      - name: Upload benchmark data
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: benchmark-data
-          path: ./benchmark/influxdb-data
-          if-no-files-found: warn
-          compression-level: 6
-          overwrite: false
-
+      # Keep the reproduction guide available for human review when the comparison fails.
       - name: Upload reproduction guide
         uses: actions/upload-artifact@v4
         if: failure()
