@@ -90,6 +90,7 @@ protected:
         }
         analyticsManager.stop();
         delete analytic_store;
+        Config::get_instance().set_enable_search_analytics(false);
     }
 };
 
