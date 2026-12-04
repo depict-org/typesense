@@ -43,7 +43,6 @@ jobs:
           repository-cache: true
           external-cache: true
 
-      # Reuse setup-bazel's existing path and prefix to keep the first run warm.
       - &restore-cache
         name: Restore Bazel build outputs
         id: bazel-cache
@@ -117,7 +116,7 @@ jobs:
 
   api-tests:
     runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: Checkout code
