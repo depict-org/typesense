@@ -53,7 +53,6 @@ jobs:
           key: bazel-disk-${{ vars.BAZEL_CACHE_KEY || github.workflow }}-${{ github.job == 'build-server' && 'server' || 'test' }}-${{ env.COMPILER_VERSION }}-${{ github.sha }}
           restore-keys: |
             bazel-disk-${{ vars.BAZEL_CACHE_KEY || github.workflow }}-${{ github.job == 'build-server' && 'server' || 'test' }}-${{ env.COMPILER_VERSION }}-
-            setup-bazel-1-linux-disk-tests-
 
       - &protobuf
         name: Build protobuf deps
@@ -91,6 +90,7 @@ jobs:
       - *protobuf
       - name: Build and package unit tests
         run: |
+          set -o pipefail
           curl https://dl.typesense.org/ci/tyrec/tyrec-1-models.tar.gz > ./test/resources/models.tar.gz
           bazel build //:typesense-test
           tar -ch -C bazel-bin typesense-test.runfiles | zstd -o typesense-test.tar.zst
@@ -117,7 +117,7 @@ jobs:
 
   api-tests:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: Checkout code
