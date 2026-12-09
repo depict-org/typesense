@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   build-server:
-    runs-on: ovh-ubuntu-24.04-4
+    runs-on: ubuntu-22.04
 
     steps:
       - &checkout
@@ -80,7 +80,7 @@ jobs:
         with: {path: /home/runner/.cache/bazel-disk, key: '${{ steps.bazel-cache.outputs.cache-primary-key }}'}
 
   build-test:
-    runs-on: ovh-ubuntu-24.04-4
+    runs-on: ubuntu-22.04
     steps:
       - *checkout
       - *compiler
@@ -98,7 +98,7 @@ jobs:
       - *save-cache
   unit:
     needs: build-test
-    runs-on: ovh-ubuntu-24.04-4
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix: {shard: [0, 1, 2, 3, 4, 5]}
@@ -115,7 +115,7 @@ jobs:
         with: {name: 'unit-${{ matrix.shard }}-logs', path: '${{ runner.temp }}/unit.xml'}
 
   api-tests:
-    runs-on: ovh-ubuntu-24.04-4
+    runs-on: ubuntu-22.04
     timeout-minutes: 90
 
     steps:
