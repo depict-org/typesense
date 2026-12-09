@@ -5,6 +5,7 @@
 #include <thread>
 #include <signal.h>
 #include <h2o.h>
+#include <unistd.h>
 #include <iostream>
 #include <auth_manager.h>
 #include <app_metrics.h>
@@ -351,6 +352,17 @@ void HttpServer::on_res_generator_dispose(void *self) {
 }
 
 int HttpServer::catch_all_handler(h2o_handler_t *_h2o_handler, h2o_req_t *req) {
+    static const std::string origin_hostname = []() {
+        char hostname[256] = {};
+        return gethostname(hostname, sizeof(hostname) - 1) == 0 ? std::string(hostname) : std::string("unknown");
+    }();
+    const auto& receive_time = req->processed_at.at;
+    const auto receive_time_ms = receive_time.tv_sec * 1000LL + receive_time.tv_usec / 1000;
+    const std::string origin_header_value = origin_hostname + ";recv=" + std::to_string(receive_time_ms);
+    const h2o_iovec_t origin_header = h2o_strdup(&req->pool, origin_header_value.data(), origin_header_value.size());
+    h2o_add_header_by_str(&req->pool, &req->res.headers, H2O_STRLIT("x-depict-origin"),
+                          0, nullptr, origin_header.base, origin_header.len);
+
     h2o_custom_req_handler_t* h2o_handler = (h2o_custom_req_handler_t *)_h2o_handler;
 
     const std::string & http_method = std::string(req->method.base, req->method.len);
