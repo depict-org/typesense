@@ -856,7 +856,8 @@ public:
 
     void batch_index(std::vector<index_record>& index_records, std::vector<std::string>& json_out, size_t &num_indexed,
                      const bool& return_doc, const bool& return_id, const size_t remote_embedding_batch_size = 200,
-                     const size_t remote_embedding_timeout_ms = 60000, const size_t remote_embedding_num_tries = 2);
+                     const size_t remote_embedding_timeout_ms = 60000, const size_t remote_embedding_num_tries = 2,
+                     import_timing_t* import_timing = nullptr);
 
     void parse_search_query(const std::string &query, std::vector<std::string>& q_include_tokens, std::vector<std::string>& q_include_tokens_non_stemmed,
                             std::vector<std::vector<std::string>>& q_exclude_tokens,
@@ -878,7 +879,8 @@ public:
     nlohmann::json get_summary_json(const std::vector<std::string>& exclude_fields = {}) const;
 
     size_t batch_index_in_memory(std::vector<index_record>& index_records, const size_t remote_embedding_batch_size,
-                                 const size_t remote_embedding_timeout_ms, const size_t remote_embedding_num_tries, const bool generate_embeddings);
+                                 const size_t remote_embedding_timeout_ms, const size_t remote_embedding_num_tries,
+                                 const bool generate_embeddings, import_timing_t* import_timing = nullptr);
 
     Option<nlohmann::json> add(const std::string & json_str,
                                const index_operation_t& operation=CREATE, const std::string& id="",
@@ -890,7 +892,8 @@ public:
                             const bool& return_doc=false, const bool& return_id=false,
                             const size_t remote_embedding_batch_size=200,
                             const size_t remote_embedding_timeout_ms=60000,
-                            const size_t remote_embedding_num_tries=2);
+                            const size_t remote_embedding_num_tries=2,
+                            import_timing_t* import_timing = nullptr);
 
     Option<nlohmann::json> update_matching_filter(const std::string& filter_query,
                                                   const std::string & json_str,

@@ -506,8 +506,10 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
                                     const DIRTY_VALUES& dirty_values, const bool& return_doc, const bool& return_id,
                                     const size_t remote_embedding_batch_size,
                                     const size_t remote_embedding_timeout_ms,
-                                    const size_t remote_embedding_num_tries) {
+                                    const size_t remote_embedding_num_tries,
+                                    import_timing_t* import_timing) {
     std::vector<index_record> index_records;
+    auto batch_start_us = import_timing ? request_time_us() : 0;
 
     const size_t index_batch_size = 1000;
     size_t num_indexed = 0;
@@ -557,8 +559,13 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
             spp::sparse_hash_map<std::string, std::set<reference_pair_t>> async_referenced_ins_copy;
             tsl::htrie_map<char, field> search_schema_copy;
             tsl::htrie_set<char> object_reference_fields_copy;
+            const auto schema_wait_start_us = import_timing ? request_time_us() : 0;
             {
                 std::shared_lock lock(mutex);
+                const auto schema_start_us = import_timing ? request_time_us() : 0;
+                if(import_timing) {
+                    import_timing->lock_wait_us += schema_start_us - schema_wait_start_us;
+                }
                 fallback_field_type_copy = fallback_field_type;
                 dynamic_fields_copy = dynamic_fields;
                 nested_fields_copy = nested_fields;
@@ -566,6 +573,9 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
                 async_referenced_ins_copy = async_referenced_ins;
                 search_schema_copy = search_schema;
                 object_reference_fields_copy = object_reference_fields;
+                if(import_timing) {
+                    import_timing->schema_copy_us += request_time_us() - schema_start_us;
+                }
             }
 
             // if `fallback_field_type` or `dynamic_fields` is enabled, update schema first before indexing
@@ -587,7 +597,11 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
         }
 
         if(!new_fields.empty()) {
+            const auto schema_wait_start_us = import_timing ? request_time_us() : 0;
             std::unique_lock lock(mutex);
+            if(import_timing) {
+                import_timing->lock_wait_us += request_time_us() - schema_wait_start_us;
+            }
 
             bool found_new_field = false;
             for(auto& new_field: new_fields) {
@@ -612,10 +626,21 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
         do_batched_index:
 
         if((i+1) % index_batch_size == 0 || i == json_lines.size()-1 || repeated_doc) {
-            batch_index(index_records, json_lines, num_indexed, return_doc, return_id, remote_embedding_batch_size, remote_embedding_timeout_ms, remote_embedding_num_tries);
+            const auto batch_documents = index_records.size();
+            if(import_timing) {
+                // Preparation includes parsing, old-document reads and schema detection, excluding copying/waits.
+                import_timing->prep_us = request_time_us() - batch_start_us - import_timing->schema_copy_us -
+                                         import_timing->lock_wait_us;
+            }
+            batch_index(index_records, json_lines, num_indexed, return_doc, return_id, remote_embedding_batch_size,
+                        remote_embedding_timeout_ms, remote_embedding_num_tries, import_timing);
 
             if(found_batch_new_field) {
+                const auto persist_start_us = import_timing ? request_time_us() : 0;
                 persist_collection_meta();
+                if(import_timing) {
+                    import_timing->persist_us += request_time_us() - persist_start_us;
+                }
             }
 
             // to return the document for the single doc add cases
@@ -628,6 +653,27 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
 
             index_records.clear();
             batch_doc_ids.clear();
+
+            if(import_timing) {
+                const auto batch_ms = (request_time_us() - batch_start_us + import_timing->queue_wait_us) / 1000;
+                const auto slow_request_ms = Config::get_instance().get_log_slow_requests_time_ms();
+                if(slow_request_ms >= 0 && batch_ms >= uint64_t(slow_request_ms)) {
+                    LOG(INFO) << "event=slow_request, operation=import_batch, time=" << batch_ms << " ms"
+                              << ", queue_wait_ms=" << import_timing->queue_wait_us / 1000
+                              << ", prep_ms=" << import_timing->prep_us / 1000
+                              << ", schema_copy_ms=" << import_timing->schema_copy_us / 1000
+                              << ", validate_ms=" << import_timing->validate_us / 1000
+                              << ", lock_wait_ms=" << import_timing->lock_wait_us / 1000
+                              << ", locked_remove_ms=" << import_timing->locked_remove_us / 1000
+                              << ", locked_insert_ms=" << import_timing->locked_insert_us / 1000
+                              << ", persist_ms=" << import_timing->persist_us / 1000
+                              << ", slowest_field=" << import_timing->slowest_field
+                              << ", slowest_field_ms=" << import_timing->slowest_field_us / 1000
+                              << ", collection=" << name << ", documents=" << batch_documents;
+                }
+                *import_timing = {};
+                batch_start_us = request_time_us();
+            }
         }
     }
 
@@ -732,9 +778,12 @@ Option<nlohmann::json> Collection::update_matching_filter(const std::string& fil
 }
 void Collection::batch_index(std::vector<index_record>& index_records, std::vector<std::string>& json_out,
                              size_t &num_indexed, const bool& return_doc, const bool& return_id, const size_t remote_embedding_batch_size,
-                             const size_t remote_embedding_timeout_ms, const size_t remote_embedding_num_tries) {
+                             const size_t remote_embedding_timeout_ms, const size_t remote_embedding_num_tries,
+                             import_timing_t* import_timing) {
 
-    batch_index_in_memory(index_records, remote_embedding_batch_size, remote_embedding_timeout_ms, remote_embedding_num_tries, true);
+    batch_index_in_memory(index_records, remote_embedding_batch_size, remote_embedding_timeout_ms, remote_embedding_num_tries,
+                          true, import_timing);
+    const auto persist_start_us = import_timing ? request_time_us() : 0;
 
     // store only documents that were indexed in-memory successfully
     for(auto& index_record: index_records) {
@@ -836,6 +885,9 @@ void Collection::batch_index(std::vector<index_record>& index_records, std::vect
         json_out[index_record.position] = res.dump(-1, ' ', false,
                                                    nlohmann::detail::error_handler_t::ignore);
     }
+    if(import_timing) {
+        import_timing->persist_us += request_time_us() - persist_start_us;
+    }
 }
 
 Option<uint32_t> Collection::index_in_memory(nlohmann::json &document, uint32_t seq_id,
@@ -869,20 +921,33 @@ Option<uint32_t> Collection::index_in_memory(nlohmann::json &document, uint32_t 
 }
 
 size_t Collection::batch_index_in_memory(std::vector<index_record>& index_records, const size_t remote_embedding_batch_size,
-                                         const size_t remote_embedding_timeout_ms, const size_t remote_embedding_num_tries, const bool generate_embeddings) {
+                                         const size_t remote_embedding_timeout_ms, const size_t remote_embedding_num_tries,
+                                         const bool generate_embeddings, import_timing_t* import_timing) {
+    auto lock_start_us = import_timing ? request_time_us() : 0;
     std::shared_lock alter_shlock(alter_mutex);
     std::shared_lock shlock(mutex);
+    const auto validate_start_us = import_timing ? request_time_us() : 0;
+    if(import_timing) {
+        import_timing->lock_wait_us += validate_start_us - lock_start_us;
+    }
     Index::batch_validate_and_preprocess(index, index_records, default_sorting_field, search_schema, embedding_fields,
                     fallback_field_type, token_separators, symbols_to_index, true, remote_embedding_batch_size,
                     remote_embedding_timeout_ms, remote_embedding_num_tries, generate_embeddings);
+    if(import_timing) {
+        import_timing->validate_us += request_time_us() - validate_start_us;
+    }
     shlock.unlock();
+    lock_start_us = import_timing ? request_time_us() : 0;
     std::unique_lock lock(mutex);
+    if(import_timing) {
+        import_timing->lock_wait_us += request_time_us() - lock_start_us;
+    }
     const auto collection_name = name;
     std::unordered_set<std::string> found_fields;
     size_t num_indexed = Index::batch_memory_index(index, index_records, default_sorting_field,
                                                    search_schema, embedding_fields, fallback_field_type,
                                                    token_separators, symbols_to_index, found_fields,
-                                                   false, tsl::htrie_map<char, field>(), collection_name);
+                                                   false, tsl::htrie_map<char, field>(), collection_name, import_timing);
     num_documents += num_indexed;
 
     spp::sparse_hash_map<std::string, std::set<reference_pair_t>> found_async_referenced_ins;
