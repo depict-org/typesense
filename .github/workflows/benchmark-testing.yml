@@ -9,7 +9,7 @@ concurrency:
 
 jobs:
   benchmark-testing:
-    runs-on: ubuntu-22.04
+    runs-on: ovh-ubuntu-24.04-4
 
     steps:
       - name: Checkout code
