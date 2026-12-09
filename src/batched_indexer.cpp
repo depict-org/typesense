@@ -84,6 +84,7 @@ void BatchedIndexer::enqueue(const std::shared_ptr<http_req>& req, const std::sh
             {
                 std::unique_lock lk2(mutex);
                 req_res_map[req->start_ts].is_complete = true;
+                req_res_map[req->start_ts].req->import_enqueue_us = request_time_us();
                 req_colls.emplace(req->start_ts, coll_name);
             }
 
@@ -215,6 +216,7 @@ void BatchedIndexer::run() {
                 uint64_t req_id = queue.front();
                 queue.pop_front();
                 qlk.unlock();
+                const auto dequeued_us = request_time_us();
 
                 std::unique_lock mlk(mutex);
                 auto req_res_map_it = req_res_map.find(req_id);
@@ -246,6 +248,8 @@ void BatchedIndexer::run() {
 
                 const std::shared_ptr<http_req>& orig_req = orig_req_res.req;
                 const std::shared_ptr<http_res>& orig_res = orig_req_res.res;
+                orig_req->import_queue_wait_us = orig_req->import_enqueue_us == 0 ? 0 :
+                                                 dequeued_us - orig_req->import_enqueue_us;
                 bool is_live_req = orig_res->is_alive;
 
                 route_path* found_rpath = nullptr;
@@ -568,6 +572,7 @@ void BatchedIndexer::load_state(const nlohmann::json& state) {
     for(auto& kv: state["req_res_map"].items()) {
         std::shared_ptr<http_req> req = std::make_shared<http_req>();
         req->load_from_json(kv.value()["req"].get<std::string>());
+        req->import_enqueue_us = request_time_us();
 
         std::shared_ptr<http_res> res = std::make_shared<http_res>(nullptr);
         req_res_t req_res(kv.value()["start_ts"].get<uint64_t>(),

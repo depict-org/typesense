@@ -283,6 +283,9 @@ struct http_req {
     uint64_t enqueue_ts = 0, run_start_ts = 0, run_end_ts = 0, cpu_us = 0;
     RequestWaits waits;
 
+    // Monotonic, process-local import queue measurements; not serialized.
+    uint64_t import_enqueue_us = 0, import_queue_wait_us = 0;
+
     // timestamp from the underlying http library
     uint64_t conn_ts;
 

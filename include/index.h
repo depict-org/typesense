@@ -2,6 +2,7 @@
 
 #include <string>
 #include "eval_membership_cache.h"
+#include "import_timing.h"
 #include <unordered_map>
 #include <vector>
 #include <mutex>
@@ -885,7 +886,8 @@ public:
                       const bool is_update);
 
     Option<uint32_t> remove(const uint32_t seq_id, nlohmann::json & document,
-                            const std::vector<field>& del_fields, const bool is_update);
+                            const std::vector<field>& del_fields, const bool is_update,
+                            import_timing_t* import_timing = nullptr);
 
     static void validate_and_preprocess(Index *index, std::vector<index_record>& iter_batch,
                                           const size_t batch_start_index, const size_t batch_size,
@@ -921,7 +923,8 @@ public:
                                      std::unordered_set<std::string>& found_fields,
                                      const bool use_addition_fields = false,
                                      const tsl::htrie_map<char, field>& addition_fields = tsl::htrie_map<char, field>(),
-                                     const std::string& collection_name = "");
+                                     const std::string& collection_name = "",
+                                     import_timing_t* import_timing = nullptr);
 
     void index_field_in_memory(const std::string& collection_name, const field& afield,
                                std::vector<index_record>& iter_batch);

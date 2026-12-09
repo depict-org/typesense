@@ -650,7 +650,7 @@ size_t Index::batch_memory_index(Index *index,
                                  const std::vector<char>& symbols_to_index,
                                  std::unordered_set<std::string>& found_fields,
                                  const bool use_addition_fields, const tsl::htrie_map<char, field>& addition_fields,
-                                 const std::string& collection_name) {
+                                 const std::string& collection_name, import_timing_t* import_timing) {
     const size_t concurrency = Config::get_instance().get_max_indexing_concurrency();
     const size_t num_threads = std::min(concurrency, iter_batch.size());
     const size_t window_size = (num_threads == 0) ? 0 :
@@ -666,7 +666,9 @@ size_t Index::batch_memory_index(Index *index,
 
     // local is need to propogate the thread local inside threads launched below
     auto local_write_log_index = write_log_index;
-    
+    const auto remove_start_us = import_timing ? request_time_us() : 0;
+    const auto remove_wait_us = import_timing ? import_timing->lock_wait_us : 0;
+
     for(size_t i = 0; i < iter_batch.size(); i++) {
         auto& index_rec = iter_batch[i];
 
@@ -676,7 +678,7 @@ size_t Index::batch_memory_index(Index *index,
         }
 
         if(index_rec.is_update) {
-            index->remove(index_rec.seq_id, index_rec.del_doc, {}, index_rec.is_update);
+            index->remove(index_rec.seq_id, index_rec.del_doc, {}, index_rec.is_update, import_timing);
         } else if(index_rec.indexed.ok()) {
             num_indexed++;
         }
@@ -686,7 +688,16 @@ size_t Index::batch_memory_index(Index *index,
         }
     }
 
+    const auto insert_wait_start_us = import_timing ? request_time_us() : 0;
+    if(import_timing) {
+        import_timing->locked_remove_us += insert_wait_start_us - remove_start_us -
+                                           (import_timing->lock_wait_us - remove_wait_us);
+    }
     std::unique_lock ulock(index->mutex);
+    const auto insert_start_us = import_timing ? request_time_us() : 0;
+    if(import_timing) {
+        import_timing->lock_wait_us += insert_start_us - insert_wait_start_us;
+    }
     ++index->eval_cache_generation; // Reindex/insert phase, including partial failures.
 
     for(const auto& field_name: found_fields) {
@@ -699,6 +710,7 @@ size_t Index::batch_memory_index(Index *index,
 
         index->thread_pool->enqueue([&, field_name]() {
             write_log_index = local_write_log_index;
+            const auto field_start_us = import_timing ? request_time_us() : 0;
 
             const field& f = (field_name == "id") ?
                              field("id", field_types::STRING, false) : indexable_schema.at(field_name);
@@ -711,7 +723,13 @@ size_t Index::batch_memory_index(Index *index,
                 }
             }
 
+            const auto field_us = import_timing ? request_time_us() - field_start_us : 0;
             std::unique_lock<std::mutex> lock(m_process);
+            // Reuse the completion lock: no additional locking for timing.
+            if(import_timing && field_us > import_timing->slowest_field_us) {
+                import_timing->slowest_field_us = field_us;
+                import_timing->slowest_field = field_name;
+            }
             num_processed++;
             cv_process.notify_one();
         });
@@ -722,6 +740,9 @@ size_t Index::batch_memory_index(Index *index,
         cv_process.wait(lock_process, [&](){ return num_processed == num_queued; });
     }
 
+    if(import_timing) {
+        import_timing->locked_insert_us += request_time_us() - insert_start_us;
+    }
     return num_indexed;
 }
 
@@ -7754,8 +7775,13 @@ void Index::remove_field(uint32_t seq_id, nlohmann::json& document, const std::s
 }
 
 Option<uint32_t> Index::remove(const uint32_t seq_id, nlohmann::json & document,
-                               const std::vector<field>& del_fields, const bool is_update) {
+                               const std::vector<field>& del_fields, const bool is_update,
+                               import_timing_t* import_timing) {
+    const auto lock_start_us = import_timing ? request_time_us() : 0;
     std::unique_lock lock(mutex);
+    if(import_timing) {
+        import_timing->lock_wait_us += request_time_us() - lock_start_us;
+    }
     ++eval_cache_generation; // Invalidate before removals, including update/rollback phases.
 
     // The exception during removal is mostly because of an edge case with auto schema detection:
