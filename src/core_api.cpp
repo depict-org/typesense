@@ -1106,8 +1106,11 @@ bool post_multi_search(const std::shared_ptr<http_req>& req, const std::shared_p
             auto nl_search_op = NaturalLanguageSearchModelManager::process_nl_query_and_augment_params(req->params, prompt_cache_ttl);
 
             std::string results_json_str;
+            const auto search_begin = std::chrono::steady_clock::now();
             Option<bool> search_op = CollectionManager::do_search(req->params, req->embedded_params_vec[i],
                                                                   results_json_str, req->conn_ts, &eval_cache);
+            req->search_ms.push_back(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - search_begin).count());
 
             auto nl_processing_time_ms = nl_search_op.ok() ? nl_search_op.get() : 0;
             if(search_op.ok()) {
