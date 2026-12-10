@@ -2,6 +2,11 @@
 #include "core_api.h"
 #include "thread_local_vars.h"
 #include "collection_manager.h"
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 BatchedIndexer::BatchedIndexer(HttpServer* server, Store* store, Store* meta_store, const size_t num_threads,
                                const Config& config, const std::atomic<bool>& skip_writes):
@@ -124,7 +129,7 @@ void BatchedIndexer::enqueue(const std::shared_ptr<http_req>& req, const std::sh
                 std::unique_lock qlk(qmutuxes[queue_id].mcv);
                 queues[queue_id].emplace_back(req->start_ts);
                 qlk.unlock();
-                qmutuxes[queue_id].cv.notify_one();
+                qmutuxes[queue_id].cv.notify_all();
             }
         }
 
@@ -192,16 +197,157 @@ std::string BatchedIndexer::get_collection_name(const std::shared_ptr<http_req>&
     return coll_name;
 }
 
+int64_t BatchedIndexer::last_chunk_log_index(uint64_t req_id, uint32_t num_chunks) {
+    std::string chunk;
+    if(num_chunks == 0) return 0;
+    const auto status = store->get(get_req_prefix_key(req_id) +
+            StringUtils::serialize_uint32_t(num_chunks - 1), chunk);
+    if(status == StoreStatus::NOT_FOUND) return 0; // Already applied, or a missing chunk: serialize safely.
+    try {
+        if(status != StoreStatus::ERROR) return nlohmann::json::parse(chunk).value("log_index", int64_t(0));
+    } catch(const std::exception&) {}
+    LOG(ERROR) << "Could not read the last-chunk log index for request " << req_id << "; it will apply serially.";
+    return -1;
+}
+
+void BatchedIndexer::apply_request(uint64_t req_id, int64_t version,
+                                   const std::function<void()>& wait_for_turn) {
+    const auto dequeued_us = request_time_us();
+    std::unique_lock mlk(mutex);
+    auto req_res_map_it = req_res_map.find(req_id);
+    if(req_res_map_it == req_res_map.end()) {
+        LOG(ERROR) << "Req ID " << req_id << " not found in req_res_map.";
+        return;
+    }
+
+    req_res_t& orig_req_res = req_res_map_it->second;
+    mlk.unlock();
+    orig_req_res.req->import_version = version;
+
+    // scan db for all logs associated with request
+    const std::string& req_key_prefix = get_req_prefix_key(req_id);
+
+    /*  Format of the key: $RL_reqId_chunkId
+        NOTE: we use an explicit `next_chunk_index` so that the reads can resume from a partially request.
+    */
+    const std::string& req_key_start_prefix = req_key_prefix + StringUtils::serialize_uint32_t(
+                                                      orig_req_res.next_chunk_index);
+
+    std::string ub_str = get_req_suffix_key(req_id);
+    rocksdb::Slice ub_slice(ub_str);
+    std::unique_ptr<rocksdb::Iterator> iter {
+        store->scan(req_key_start_prefix, &ub_slice)
+    };
+
+    // used to handle partial JSON documents caused by chunking
+    std::string& prev_body = orig_req_res.prev_req_body;
+
+    const std::shared_ptr<http_req>& orig_req = orig_req_res.req;
+    const std::shared_ptr<http_res>& orig_res = orig_req_res.res;
+    orig_req->import_queue_wait_us = orig_req->import_enqueue_us == 0 ? 0 :
+                                     dequeued_us - orig_req->import_enqueue_us;
+    bool is_live_req = orig_res->is_alive;
+
+    route_path* found_rpath = nullptr;
+    bool route_found = server->get_route(orig_req->route_hash, &found_rpath);
+    bool async_res = false;
+
+    while(iter->Valid() && iter->key().starts_with(req_key_prefix)) {
+        std::shared_lock slk(pause_mutex); // used for snapshot
+        if(wait_for_turn) orig_req->import_wait_for_turn = [&] {
+            // Before the first turn wait, only existing-ID versioned upserts ran in this chunk.
+            // prev_body and next_chunk_index still mark its start, so snapshots can replay them.
+            slk.unlock();
+            wait_for_turn();
+            slk.lock();
+        };
+        orig_req->body = prev_body;
+        orig_req->load_from_json(iter->value().ToString());
+
+        // update thread local for reference during a crash
+        write_log_index = orig_req->log_index;
+
+        if(write_log_index == skip_index) {
+            LOG(ERROR) << "Skipping write log index " << write_log_index
+                       << " which seems to have triggered a crash previously.";
+            populate_skip_index();
+        }
+
+        else {
+            //LOG(INFO) << "index req " << req_id << ", chunk index: " << orig_req_res.next_chunk_index;
+            if(route_found) {
+                if(skip_writes && found_rpath->handler != post_config) {
+                    orig_res->set(422, "Skipping write.");
+                    orig_res->final = true;
+                    async_req_res_t* async_req_res = new async_req_res_t(orig_req, orig_res, true);
+                    server->get_message_dispatcher()->send_message(HttpServer::STREAM_RESPONSE_MESSAGE, async_req_res);
+                    goto end;
+                }
+
+                async_res = found_rpath->async_res;
+                try {
+                    found_rpath->handler(orig_req, orig_res);
+                } catch(const std::exception& e) {
+                    const std::string& api_action = found_rpath->_get_action();
+                    LOG(ERROR) << "Exception while calling handler " << api_action;
+                    LOG(ERROR) << "Raw error: " << e.what();
+                    // bad request gets a response immediately
+                    orig_res->set_400("Bad request.");
+                    orig_res->final = true;
+                    async_res = false;
+                }
+                prev_body = orig_req->body;
+            } else {
+                orig_res->set_404();
+            }
+
+            if(is_live_req && (!route_found ||!async_res)) {
+                // sync request gets a response immediately
+                async_req_res_t* async_req_res = new async_req_res_t(orig_req, orig_res, true);
+                server->get_message_dispatcher()->send_message(HttpServer::STREAM_RESPONSE_MESSAGE, async_req_res);
+            }
+
+            if(!route_found) {
+                goto end;
+            }
+        }
+
+        end:
+
+        orig_req->import_wait_for_turn = {};
+        queued_writes--;
+        orig_req_res.next_chunk_index++;
+        iter->Next();
+
+        if(quit) {
+            break;
+        }
+    }
+
+    //LOG(INFO) << "Erasing request data from disk and memory for request " << req_id;
+
+    // we can delete the buffered request content
+    store->delete_range(req_key_prefix, req_key_prefix + StringUtils::serialize_uint32_t(UINT32_MAX));
+
+    std::unique_lock lk(mutex);
+
+    req_res_map.erase(req_id);
+    req_colls.erase(req_id);
+    lk.unlock();
+    refq_wait.cv.notify_one();
+}
+
 void BatchedIndexer::run() {
     LOG(INFO) << "Starting batch indexer with " << num_threads << " threads.";
     ThreadPool* thread_pool = new ThreadPool(num_threads);
+    ThreadPool apply_pool(num_threads, true);
     skip_index_iter = meta_store->scan(SKIP_INDICES_PREFIX, skip_index_iter_upper_bound);
     populate_skip_index();
 
     LOG(INFO) << "BatchedIndexer skip_index: " << skip_index;
 
     for(size_t i = 0; i < num_threads; i++) {
-        thread_pool->enqueue([this, i]() {
+        thread_pool->enqueue([this, i, &apply_pool]() {
             std::deque<uint64_t>& queue = queues[i];
             await_t& queue_mutex = qmutuxes[i];
 
@@ -216,121 +362,61 @@ void BatchedIndexer::run() {
                 uint64_t req_id = queue.front();
                 queue.pop_front();
                 qlk.unlock();
-                const auto dequeued_us = request_time_us();
 
-                std::unique_lock mlk(mutex);
-                auto req_res_map_it = req_res_map.find(req_id);
-                if(req_res_map_it == req_res_map.end()) {
-                    LOG(ERROR) << "Req ID " << req_id << " not found in req_res_map.";
+                std::shared_ptr<http_req> req;
+                uint32_t num_chunks;
+                {
+                    std::lock_guard lk(mutex);
+                    auto it = req_res_map.find(req_id);
+                    if(it == req_res_map.end()) continue;
+                    req = it->second.req;
+                    num_chunks = it->second.num_chunks;
+                }
+                route_path* route = nullptr;
+                const auto action = req->params.find("action");
+                bool parallel = server->get_route(req->route_hash, &route) &&
+                                route->handler == post_import_documents && action != req->params.end() &&
+                                action->second == "upsert";
+                if(parallel) {
+                    auto coll = CollectionManager::get_instance().get_collection(req->params["collection"]);
+                    parallel = coll != nullptr && !coll->has_references();
+                }
+                const auto version = parallel ? last_chunk_log_index(req_id, num_chunks) : 0;
+                if(!parallel || version <= 0) {
+                    std::unique_lock lk(queue_mutex.mcv);
+                    queue_mutex.cv.wait(lk, [&] { return queue_mutex.in_flight.empty(); });
+                    lk.unlock();
+                    apply_request(req_id, 0, {});
                     continue;
                 }
-
-                req_res_t& orig_req_res = req_res_map_it->second;
-                mlk.unlock();
-
-                // scan db for all logs associated with request
-                const std::string& req_key_prefix = get_req_prefix_key(req_id);
-
-                /*  Format of the key: $RL_reqId_chunkId
-                    NOTE: we use an explicit `next_chunk_index` so that the reads can resume from a partially request.
-                */
-                const std::string& req_key_start_prefix = req_key_prefix + StringUtils::serialize_uint32_t(
-                                                                  orig_req_res.next_chunk_index);
-
-                std::string ub_str = get_req_suffix_key(req_id);
-                rocksdb::Slice ub_slice(ub_str);
-                std::unique_ptr<rocksdb::Iterator> iter {
-                    store->scan(req_key_start_prefix, &ub_slice)
-                };
-
-                // used to handle partial JSON documents caused by chunking
-                std::string& prev_body = orig_req_res.prev_req_body;
-
-                const std::shared_ptr<http_req>& orig_req = orig_req_res.req;
-                const std::shared_ptr<http_res>& orig_res = orig_req_res.res;
-                orig_req->import_queue_wait_us = orig_req->import_enqueue_us == 0 ? 0 :
-                                                 dequeued_us - orig_req->import_enqueue_us;
-                bool is_live_req = orig_res->is_alive;
-
-                route_path* found_rpath = nullptr;
-                bool route_found = server->get_route(orig_req->route_hash, &found_rpath);
-                bool async_res = false;
-
-                while(iter->Valid() && iter->key().starts_with(req_key_prefix)) {
-                    std::shared_lock slk(pause_mutex); // used for snapshot
-                    orig_req->body = prev_body;
-                    orig_req->load_from_json(iter->value().ToString());
-
-                    // update thread local for reference during a crash
-                    write_log_index = orig_req->log_index;
-
-                    if(write_log_index == skip_index) {
-                        LOG(ERROR) << "Skipping write log index " << write_log_index
-                                   << " which seems to have triggered a crash previously.";
-                        populate_skip_index();
-                    }
-
-                    else {
-                        //LOG(INFO) << "index req " << req_id << ", chunk index: " << orig_req_res.next_chunk_index;
-                        if(route_found) {
-                            if(skip_writes && found_rpath->handler != post_config) {
-                                orig_res->set(422, "Skipping write.");
-                                orig_res->final = true;
-                                async_req_res_t* async_req_res = new async_req_res_t(orig_req, orig_res, true);
-                                server->get_message_dispatcher()->send_message(HttpServer::STREAM_RESPONSE_MESSAGE, async_req_res);
-                                goto end;
-                            }
-
-                            async_res = found_rpath->async_res;
-                            try {
-                                found_rpath->handler(orig_req, orig_res);
-                            } catch(const std::exception& e) {
-                                const std::string& api_action = found_rpath->_get_action();
-                                LOG(ERROR) << "Exception while calling handler " << api_action;
-                                LOG(ERROR) << "Raw error: " << e.what();
-                                // bad request gets a response immediately
-                                orig_res->set_400("Bad request.");
-                                orig_res->final = true;
-                                async_res = false;
-                            }
-                            prev_body = orig_req->body;
-                        } else {
-                            orig_res->set_404();
-                        }
-
-                        if(is_live_req && (!route_found ||!async_res)) {
-                            // sync request gets a response immediately
-                            async_req_res_t* async_req_res = new async_req_res_t(orig_req, orig_res, true);
-                            server->get_message_dispatcher()->send_message(HttpServer::STREAM_RESPONSE_MESSAGE, async_req_res);
-                        }
-
-                        if(!route_found) {
-                            goto end;
-                        }
-                    }
-
-                    end:
-
-                    queued_writes--;
-                    orig_req_res.next_chunk_index++;
-                    iter->Next();
-
-                    if(quit) {
-                        break;
-                    }
-                }
-
-                //LOG(INFO) << "Erasing request data from disk and memory for request " << req_id;
-
-                // we can delete the buffered request content
-                store->delete_range(req_key_prefix, req_key_prefix + StringUtils::serialize_uint32_t(UINT32_MAX));
-
-                std::unique_lock lk(mutex);
-
-                req_res_map.erase(req_id);
-                req_colls.erase(req_id);
+                std::unique_lock lk(queue_mutex.mcv);
+                queue_mutex.cv.wait(lk, [&] { return queue_mutex.waiting_for_turn == 0; });
+                const auto ticket = queue_mutex.next_ticket++;
+                queue_mutex.in_flight.insert(ticket);
                 lk.unlock();
-                refq_wait.cv.notify_one();
+                apply_pool.enqueue([this, req_id, version, ticket, &queue_mutex] {
+#ifdef __linux__
+                    if(setpriority(PRIO_PROCESS, syscall(SYS_gettid), 10) != 0) {
+                        LOG(ERROR) << "Could not lower apply-pool thread CPU priority.";
+                    }
+#endif
+                    struct Finish {
+                        await_t& queue;
+                        uint64_t ticket;
+                        ~Finish() {
+                            std::lock_guard lk(queue.mcv);
+                            queue.in_flight.erase(ticket);
+                            queue.cv.notify_all();
+                        }
+                    } finish{queue_mutex, ticket};
+                    apply_request(req_id, version, [&] {
+                        std::unique_lock lk(queue_mutex.mcv);
+                        ++queue_mutex.waiting_for_turn;
+                        queue_mutex.cv.wait(lk, [&] { return *queue_mutex.in_flight.begin() == ticket; });
+                        --queue_mutex.waiting_for_turn;
+                        queue_mutex.cv.notify_all();
+                    });
+                });
             }
         });
     }
@@ -375,7 +461,7 @@ void BatchedIndexer::run() {
                     std::unique_lock qlk(qmutuxes[reference_q_it->queue_id].mcv);
                     queues[reference_q_it->queue_id].emplace_back(reference_q_it->start_ts);
                     qlk.unlock();
-                    qmutuxes[reference_q_it->queue_id].cv.notify_one();
+                    qmutuxes[reference_q_it->queue_id].cv.notify_all();
                     reference_q_it = reference_q.erase(reference_q_it);
                     continue;
                 }
@@ -394,7 +480,7 @@ void BatchedIndexer::run() {
                     std::unique_lock qlk(qmutuxes[reference_q_it->queue_id].mcv);
                     queues[reference_q_it->queue_id].emplace_back(reference_q_it->start_ts);
                     qlk.unlock();
-                    qmutuxes[reference_q_it->queue_id].cv.notify_one();
+                    qmutuxes[reference_q_it->queue_id].cv.notify_all();
                     reference_q_it = reference_q.erase(reference_q_it);
                 } else {
                     reference_q_it++;
@@ -473,7 +559,7 @@ void BatchedIndexer::run() {
     LOG(INFO) << "Notifying batch indexer threads about shutdown...";
     for(size_t i = 0; i < num_threads; i++) {
         await_t& queue_mutex = qmutuxes[i];
-        queue_mutex.cv.notify_one();
+        queue_mutex.cv.notify_all();
     }
 
     LOG(INFO) << "Notifying reference sequence thread about shutdown...";
@@ -483,6 +569,7 @@ void BatchedIndexer::run() {
     LOG(INFO) << "Batched indexer threadpool shutdown...";
     thread_pool->shutdown();
     delete thread_pool;
+    apply_pool.shutdown();
 }
 
 std::string BatchedIndexer::get_req_prefix_key(uint64_t req_id) {
@@ -568,6 +655,7 @@ void BatchedIndexer::load_state(const nlohmann::json& state) {
 
     size_t num_reqs_restored = 0;
     std::set<uint64_t> queue_ids;
+    std::map<uint64_t, int64_t> restore_order;
 
     for(auto& kv: state["req_res_map"].items()) {
         std::shared_ptr<http_req> req = std::make_shared<http_req>();
@@ -591,6 +679,7 @@ void BatchedIndexer::load_state(const nlohmann::json& state) {
         // the rest will be added by enqueue() when raft log is completely read
 
         if(req_res.is_complete) {
+            restore_order[req->start_ts] = last_chunk_log_index(req->start_ts, req_res.num_chunks);
             const std::string& coll_name = get_collection_name(req);
             uint64_t queue_id = StringUtils::hash_wy(coll_name.c_str(), coll_name.size()) % num_threads;
             queue_ids.insert(queue_id);
@@ -610,11 +699,13 @@ void BatchedIndexer::load_state(const nlohmann::json& state) {
         refq_wait.cv.notify_one();
     }
 
-    // need to sort on `start_ts` to preserve original order before notifying queues
+    // Live enqueue order is the last-chunk Raft index, not request start time.
     for(auto queue_id: queue_ids) {
         std::unique_lock lk(qmutuxes[queue_id].mcv);
-        std::sort(queues[queue_id].begin(), queues[queue_id].end());
-        qmutuxes[queue_id].cv.notify_one();
+        std::sort(queues[queue_id].begin(), queues[queue_id].end(), [&](uint64_t a, uint64_t b) {
+            return std::tie(restore_order[a], a) < std::tie(restore_order[b], b);
+        });
+        qmutuxes[queue_id].cv.notify_all();
     }
 
     LOG(INFO) << "Restored " << num_reqs_restored << " in-flight requests from snapshot.";

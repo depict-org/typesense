@@ -33,9 +33,14 @@ private:
                      next_chunk_index(0), is_complete(false) {};
     };
 
+    friend class BatchedIndexerTestPeer;
+
     struct await_t {
         std::mutex mcv;
         std::condition_variable cv;
+        uint64_t next_ticket = 0;
+        size_t waiting_for_turn = 0;
+        std::set<uint64_t> in_flight;
     };
 
     struct refq_entry {
@@ -98,6 +103,11 @@ private:
     static std::string get_req_prefix_key(uint64_t req_id);
 
     static std::string get_req_suffix_key(uint64_t req_id);
+
+    int64_t last_chunk_log_index(uint64_t req_id, uint32_t num_chunks);
+
+    void apply_request(uint64_t req_id, int64_t version,
+                       const std::function<void()>& wait_for_turn);
 
 public:
 

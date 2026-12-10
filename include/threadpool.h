@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <future>
 #include <queue>
@@ -9,7 +10,7 @@
 
 class ThreadPool {
 public:
-    explicit ThreadPool(size_t);
+    explicit ThreadPool(size_t, bool wait_for_worker = false);
     template<class F, class... Args>
     decltype(auto) enqueue(F&& f, Args&&... args);
     void log_exhaustion();
@@ -25,11 +26,13 @@ private:
     std::condition_variable condition;
     std::condition_variable condition_producers;
     bool stop;
+    const bool wait_for_worker;
+    std::atomic<size_t> busy{0};
 };
 
 // the constructor just launches some amount of workers
-inline ThreadPool::ThreadPool(size_t threads)
-        :   stop(false)
+inline ThreadPool::ThreadPool(size_t threads, bool wait_for_worker)
+        :   stop(false), wait_for_worker(wait_for_worker)
 {
     for(size_t i = 0;i<threads;++i)
         workers.emplace_back(
@@ -57,6 +60,11 @@ inline ThreadPool::ThreadPool(size_t threads)
                         }
 
                         task();
+                        if(this->wait_for_worker) {
+                            std::lock_guard<std::mutex> lock(queue_mutex);
+                            --busy;
+                            condition_producers.notify_all();
+                        }
                     }
                 }
         );
@@ -76,8 +84,12 @@ decltype(auto) ThreadPool::enqueue(F&& f, Args&&... args)
     {
         std::unique_lock<std::mutex> lock(queue_mutex);
 
+        if(wait_for_worker) {
+            condition_producers.wait(lock, [this] { return stop || busy < workers.size(); });
+        }
         // don't allow enqueueing after stopping the pool
         if(!stop) {
+            if(wait_for_worker) ++busy; // Reserve before enqueueing so dispatchers cannot share a free worker.
             tasks.emplace(std::move(task));
         }
     }

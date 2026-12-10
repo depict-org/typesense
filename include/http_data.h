@@ -5,6 +5,7 @@
 #include <map>
 #include <vector>
 #include <future>
+#include <functional>
 #include <chrono>
 #include <iomanip>
 #include "json.hpp"
@@ -281,6 +282,9 @@ struct http_req {
 
     uint64_t start_ts;
     uint64_t enqueue_ts = 0, run_start_ts = 0, run_end_ts = 0, cpu_us = 0;
+    // Apply-only state, reconstructed from stored chunks and the queue after restore.
+    int64_t import_version = 0;
+    std::function<void()> import_wait_for_turn;
     RequestWaits waits;
 
     // Monotonic, process-local import queue measurements; not serialized.

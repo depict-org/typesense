@@ -468,6 +468,14 @@ private:
 
     // methods
 
+    std::mutex document_claim_mutex;
+    std::condition_variable document_claim_cv;
+    std::set<std::string> document_claims;
+
+    std::string get_doc_version_key(const std::string& doc_id) const {
+        return std::to_string(collection_id) + "_$DV_" + doc_id;
+    }
+
     std::string get_doc_id_key(const std::string & doc_id) const;
 
     std::string get_seq_id_key(uint32_t seq_id) const;
@@ -819,7 +827,9 @@ public:
     Option<doc_seq_id_t> to_doc(const std::string& json_str, nlohmann::json& document,
                                 const index_operation_t& operation,
                                 const DIRTY_VALUES dirty_values,
-                                const std::string& id="");
+                                const std::string& id="",
+                                const std::function<bool(const std::string&)>& claim_id = {},
+                                bool allow_new_seq_id = true);
 
 
     static uint32_t get_seq_id_from_key(const std::string & key);
@@ -857,7 +867,7 @@ public:
     void batch_index(std::vector<index_record>& index_records, std::vector<std::string>& json_out, size_t &num_indexed,
                      const bool& return_doc, const bool& return_id, const size_t remote_embedding_batch_size = 200,
                      const size_t remote_embedding_timeout_ms = 60000, const size_t remote_embedding_num_tries = 2,
-                     import_timing_t* import_timing = nullptr);
+                     import_timing_t* import_timing = nullptr, int64_t version = 0);
 
     void parse_search_query(const std::string &query, std::vector<std::string>& q_include_tokens, std::vector<std::string>& q_include_tokens_non_stemmed,
                             std::vector<std::vector<std::string>>& q_exclude_tokens,
@@ -893,7 +903,8 @@ public:
                             const size_t remote_embedding_batch_size=200,
                             const size_t remote_embedding_timeout_ms=60000,
                             const size_t remote_embedding_num_tries=2,
-                            import_timing_t* import_timing = nullptr);
+                            import_timing_t* import_timing = nullptr, int64_t version = 0,
+                            const std::function<void()>& wait_for_turn = {});
 
     Option<nlohmann::json> update_matching_filter(const std::string& filter_query,
                                                   const std::string & json_str,
@@ -1140,6 +1151,11 @@ public:
 
     int64_t reference_string_sort_score(const string &field_name,  const std::vector<uint32_t>& seq_ids,
                                         const bool& is_asc) const;
+
+    bool has_references() const {
+        std::shared_lock lock(mutex);
+        return !reference_fields.empty() || !referenced_in.empty() || !async_referenced_ins.empty();
+    }
 
     bool is_referenced_in(const std::string& collection_name) const;
 
