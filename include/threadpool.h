@@ -60,7 +60,7 @@ inline ThreadPool::ThreadPool(size_t threads, bool wait_for_worker)
                         }
 
                         task();
-                        if(wait_for_worker) {
+                        if(this->wait_for_worker) {
                             std::lock_guard<std::mutex> lock(queue_mutex);
                             --busy;
                             condition_producers.notify_all();
