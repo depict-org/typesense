@@ -5611,3 +5611,30 @@ TEST_F(CollectionTest, PerFieldTokenSeparatorsAndSymbolsToIndex) {
     collectionManager.drop_collection("users_1");
     collectionManager.drop_collection("users_2");
 }
+TEST_F(CollectionTest, UpsertLastChunkVersionLeavesStaleDocumentAndIndexUnchanged) {
+    nlohmann::json document;
+    auto upsert = [&](int64_t version, const std::string& title) {
+        std::vector<std::string> lines = {nlohmann::json({{"id", "versioned"}, {"title", title}, {"points", 10}}).dump()};
+        auto summary = collection->add_many(lines, document, UPSERT, "", DIRTY_VALUES::REJECT,
+                                           true, true, 200, 60000, 2, nullptr, version);
+        EXPECT_TRUE(summary["success"].get<bool>());
+        auto response = nlohmann::json::parse(lines[0]);
+        EXPECT_TRUE(response["success"].get<bool>());
+        EXPECT_EQ("versioned", response["id"]);
+        return response;
+    };
+    upsert(20, "newesttoken");
+    auto response = upsert(10, "staletoken");
+    EXPECT_EQ("newesttoken", response["document"]["title"]);
+    EXPECT_EQ("newesttoken", collection->get("versioned").get()["title"]);
+    auto stale_search = collection->search("staletoken", {"title"}, "", {}, {}, {0}, 10);
+    ASSERT_TRUE(stale_search.ok());
+    EXPECT_EQ(0, stale_search.get()["found"]);
+    auto newest_search = collection->search("newesttoken", {"title"}, "", {}, {}, {0}, 10);
+    ASSERT_TRUE(newest_search.ok());
+    EXPECT_EQ(1, newest_search.get()["found"]);
+    upsert(20, "equaltoken");
+    EXPECT_EQ("equaltoken", collection->get("versioned").get()["title"]);
+    EXPECT_EQ(0, collection->search("newesttoken", {"title"}, "", {}, {}, {0}, 10).get()["found"]);
+    EXPECT_EQ(1, collection->search("equaltoken", {"title"}, "", {}, {}, {0}, 10).get()["found"]);
+}

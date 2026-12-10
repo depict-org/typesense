@@ -203,3 +203,44 @@ TEST(HttpDataTest, SnapshotStateAndLegacyReaderPreserveSplitCharacters) {
         ASSERT_EQ("1", nlohmann::json::parse(resumed.body)["id"].get<std::string>());
     }
 }
+
+class BatchedIndexerTestPeer {
+public:
+    static std::deque<uint64_t> queue(BatchedIndexer& indexer) {
+        std::lock_guard lk(indexer.qmutuxes[0].mcv);
+        return indexer.queues[0];
+    }
+};
+
+TEST(HttpDataTest, SnapshotRestoresLastChunkOrderAcrossBarriers) {
+    const auto path = std::filesystem::temp_directory_path() /
+        ("typesense_restore_order_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(path);
+    {
+        Store store((path / "store").string()), meta((path / "meta").string());
+        std::atomic<bool> skip{false};
+        BatchedIndexer indexer(nullptr, &store, &meta, 1, Config::get_instance(), skip);
+        nlohmann::json state = {{"queued_writes", 4}, {"req_res_map", nlohmann::json::object()}};
+        for(const auto& entry: std::vector<std::pair<uint64_t, int64_t>>{{100, 30}, {200, 20}, {300, 0}}) {
+            http_req request;
+            request.start_ts = entry.first;
+            request.params["collection"] = "restore_order";
+            request.last_chunk_aggregate = true;
+            request.log_index = 999; // The saved in-memory request need not be the last chunk.
+            state["req_res_map"][std::to_string(entry.first)] = {
+                {"start_ts", entry.first}, {"last_updated", 1}, {"num_chunks", 2},
+                {"next_chunk_index", entry.second == 0 ? 2 : 0}, {"is_complete", true},
+                {"req", request.to_json()}, {"prev_req_body", ""}};
+            if(entry.second != 0) {
+                request.log_index = entry.second;
+                ASSERT_TRUE(store.insert(std::string(BatchedIndexer::RAFT_REQ_LOG_PREFIX) +
+                    StringUtils::serialize_uint64_t(entry.first) + "_" + StringUtils::serialize_uint32_t(1),
+                    request.to_json()));
+            }
+        }
+        indexer.load_state(state);
+        // Missing chunks sort first and apply nothing; the two pending writes keep live order.
+        EXPECT_EQ((std::deque<uint64_t>{300, 200, 100}), BatchedIndexerTestPeer::queue(indexer));
+    }
+    std::filesystem::remove_all(path);
+}

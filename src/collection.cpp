@@ -223,7 +223,9 @@ Option<bool> Collection::update_async_references_with_lock(const std::string& re
 Option<doc_seq_id_t> Collection::to_doc(const std::string & json_str, nlohmann::json& document,
                                         const index_operation_t& operation,
                                         const DIRTY_VALUES dirty_values,
-                                        const std::string& id) {
+                                        const std::string& id,
+                                        const std::function<bool(const std::string&)>& claim_id,
+                                        bool allow_new_seq_id) {
     try {
         document = nlohmann::json::parse(json_str);
     } catch(const std::exception& e) {
@@ -253,6 +255,10 @@ Option<doc_seq_id_t> Collection::to_doc(const std::string & json_str, nlohmann::
             return Option<doc_seq_id_t>(400, "For update, the `id` key must be provided.");
         }
         // for UPSERT, EMPLACE or CREATE, if a document does not have an ID, we will treat it as a new doc
+        // Code 0 is internal: flush/release claims, wait, then repeat the line.
+        if(!allow_new_seq_id || (claim_id && !claim_id(std::to_string(next_seq_id.load())))) {
+            return Option<doc_seq_id_t>(0, "Retry document lookup.");
+        }
         uint32_t seq_id = get_next_seq_id();
         document["id"] = std::to_string(seq_id);
 
@@ -263,6 +269,9 @@ Option<doc_seq_id_t> Collection::to_doc(const std::string & json_str, nlohmann::
         }
 
         const std::string& doc_id = document["id"];
+        if(claim_id && !claim_id(doc_id)) {
+            return Option<doc_seq_id_t>(0, "Retry document lookup.");
+        }
 
         // try to get the corresponding sequence id from disk if present
         std::string seq_id_str;
@@ -290,6 +299,9 @@ Option<doc_seq_id_t> Collection::to_doc(const std::string & json_str, nlohmann::
                 return Option<doc_seq_id_t>(404, "Could not find a document with id: " + doc_id);
             } else {
                 // for UPSERT, EMPLACE or CREATE, if a document with given ID is not found, we will treat it as a new doc
+                if(!allow_new_seq_id) {
+                    return Option<doc_seq_id_t>(0, "Retry document lookup.");
+                }
                 uint32_t seq_id = get_next_seq_id();
 
                 return Option<doc_seq_id_t>(doc_seq_id_t{seq_id, true});
@@ -507,7 +519,8 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
                                     const size_t remote_embedding_batch_size,
                                     const size_t remote_embedding_timeout_ms,
                                     const size_t remote_embedding_num_tries,
-                                    import_timing_t* import_timing) {
+                                    import_timing_t* import_timing, int64_t version,
+                                    const std::function<void()>& wait_for_turn) {
     std::vector<index_record> index_records;
     auto batch_start_us = import_timing ? request_time_us() : 0;
 
@@ -517,11 +530,45 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
 
     // ensures that document IDs are not repeated within the same batch
     std::set<std::string> batch_doc_ids;
-    bool found_batch_new_field = false;
+    auto release_claims = [&] {
+        std::lock_guard lk(document_claim_mutex);
+        for(const auto& doc_id: batch_doc_ids) document_claims.erase(doc_id);
+        batch_doc_ids.clear();
+        document_claim_cv.notify_all();
+    };
+    struct Release {
+        std::function<void()> release;
+        ~Release() { release(); }
+    } release_on_exit{release_claims};
+    bool allocation_ready = !wait_for_turn;
 
     for(size_t i=0; i < json_lines.size(); i++) {
         const std::string & json_line = json_lines[i];
-        Option<doc_seq_id_t> doc_seq_id_op = to_doc(json_line, document, operation, dirty_values, id);
+        bool repeated_doc = false, stale = false, needs_turn = false;
+        std::string waiting_id, claim_error;
+        auto claim_id = [&](const std::string& doc_id) {
+            if(batch_doc_ids.count(doc_id)) {
+                repeated_doc = true;
+                return false;
+            }
+            {
+                std::lock_guard lk(document_claim_mutex);
+                if(!document_claims.insert(doc_id).second) {
+                    waiting_id = doc_id;
+                    return false;
+                }
+                batch_doc_ids.insert(doc_id);
+            }
+            if(version != 0) {
+                std::string stored;
+                const auto status = store->get(get_doc_version_key(doc_id), stored);
+                if(status == StoreStatus::ERROR) claim_error = "Could not read document version.";
+                stale = status == StoreStatus::FOUND && version < std::stoll(stored);
+            }
+            return !stale && claim_error.empty();
+        };
+        auto doc_seq_id_op = to_doc(json_line, document, operation, dirty_values, id, claim_id, allocation_ready);
+        if(!claim_error.empty()) doc_seq_id_op = Option<doc_seq_id_t>(500, claim_error);
 
         const uint32_t seq_id = doc_seq_id_op.ok() ? doc_seq_id_op.get().seq_id : 0;
         index_record record(i, seq_id, document, operation, dirty_values);
@@ -529,28 +576,29 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
         // NOTE: we overwrite the input json_lines with result to avoid memory pressure
 
         record.is_update = false;
-        bool repeated_doc = false;
-
         std::vector<field> new_fields;
+        if(stale) {
+            nlohmann::json result = {{"success", true}};
+            if(return_id) result["id"] = document["id"];
+            if(return_doc) result["document"] = get(document["id"]).get();
+            json_lines[i] = result.dump();
+            num_indexed++;
+            goto do_batched_index;
+        }
+        if(!doc_seq_id_op.ok() && doc_seq_id_op.code() == 0) {
+            needs_turn = !repeated_doc && waiting_id.empty();
+            repeated_doc = true;
+            i--;
+            goto do_batched_index;
+        }
         if(!doc_seq_id_op.ok()) {
             record.index_failure(doc_seq_id_op.code(), doc_seq_id_op.error());
         } else {
-            const std::string& doc_id = record.doc["id"].get<std::string>();
-            repeated_doc = (batch_doc_ids.find(doc_id) != batch_doc_ids.end());
-
-            if(repeated_doc) {
-                // when a document repeats, we send the batch until this document so that we can deal with conflicts
-                i--;
-                goto do_batched_index;
-            }
-
             record.is_update = !doc_seq_id_op.get().is_new;
 
             if(record.is_update) {
                 get_document_from_store(get_seq_id_key(seq_id), record.old_doc);
             }
-
-            batch_doc_ids.insert(doc_id);
 
             std::string fallback_field_type_copy;
             std::unordered_map<std::string, field> dynamic_fields_copy;
@@ -607,7 +655,6 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
             for(auto& new_field: new_fields) {
                 if(search_schema.find(new_field.name) == search_schema.end()) {
                     found_new_field = true;
-                    found_batch_new_field = true;
                     search_schema.emplace(new_field.name, new_field);
                     fields.emplace_back(new_field);
                     if(new_field.nested) {
@@ -618,6 +665,10 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
 
             if(found_new_field) {
                 index->refresh_schemas(new_fields, {});
+                // The schema and its persisted metadata must advance under the same lock.
+                const auto persist_start_us = import_timing ? request_time_us() : 0;
+                persist_collection_meta();
+                if(import_timing) import_timing->persist_us += request_time_us() - persist_start_us;
             }
         }
 
@@ -633,15 +684,7 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
                                          import_timing->lock_wait_us;
             }
             batch_index(index_records, json_lines, num_indexed, return_doc, return_id, remote_embedding_batch_size,
-                        remote_embedding_timeout_ms, remote_embedding_num_tries, import_timing);
-
-            if(found_batch_new_field) {
-                const auto persist_start_us = import_timing ? request_time_us() : 0;
-                persist_collection_meta();
-                if(import_timing) {
-                    import_timing->persist_us += request_time_us() - persist_start_us;
-                }
-            }
+                        remote_embedding_timeout_ms, remote_embedding_num_tries, import_timing, version);
 
             // to return the document for the single doc add cases
             if(index_records.size() == 1) {
@@ -652,7 +695,14 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
             }
 
             index_records.clear();
-            batch_doc_ids.clear();
+            release_claims();
+            if(needs_turn) {
+                wait_for_turn();
+                allocation_ready = true;
+            } else if(!waiting_id.empty()) {
+                std::unique_lock lk(document_claim_mutex);
+                document_claim_cv.wait(lk, [&] { return !document_claims.count(waiting_id); });
+            }
 
             if(import_timing) {
                 const auto batch_ms = (request_time_us() - batch_start_us + import_timing->queue_wait_us) / 1000;
@@ -779,12 +829,17 @@ Option<nlohmann::json> Collection::update_matching_filter(const std::string& fil
 void Collection::batch_index(std::vector<index_record>& index_records, std::vector<std::string>& json_out,
                              size_t &num_indexed, const bool& return_doc, const bool& return_id, const size_t remote_embedding_batch_size,
                              const size_t remote_embedding_timeout_ms, const size_t remote_embedding_num_tries,
-                             import_timing_t* import_timing) {
+                             import_timing_t* import_timing, int64_t version) {
 
     batch_index_in_memory(index_records, remote_embedding_batch_size, remote_embedding_timeout_ms, remote_embedding_num_tries,
                           true, import_timing);
     const auto persist_start_us = import_timing ? request_time_us() : 0;
 
+    std::vector<std::string> nonstored_fields;
+    {
+        std::shared_lock lock(mutex);
+        for(const auto& f: fields) if(!f.store) nonstored_fields.push_back(f.name);
+    }
     // store only documents that were indexed in-memory successfully
     for(auto& index_record: index_records) {
         nlohmann::json res;
@@ -792,14 +847,13 @@ void Collection::batch_index(std::vector<index_record>& index_records, std::vect
         if(index_record.indexed.ok()) {
             if(index_record.is_update) {
                 remove_flat_fields(index_record.new_doc);
-                for(auto& field: fields) {
-                    if(!field.store) {
-                        index_record.new_doc.erase(field.name);
-                    }
-                }
+                for(const auto& field_name: nonstored_fields) index_record.new_doc.erase(field_name);
                 const std::string& serialized_json = index_record.new_doc.dump(-1, ' ', false, nlohmann::detail::error_handler_t::ignore);
 
-                bool write_ok = store->insert(get_seq_id_key(index_record.seq_id), serialized_json);
+                rocksdb::WriteBatch batch;
+                batch.Put(get_seq_id_key(index_record.seq_id), serialized_json);
+                if(version != 0) batch.Put(get_doc_version_key(index_record.new_doc["id"]), std::to_string(version));
+                bool write_ok = store->batch_write(batch);
 
                 if(!write_ok) {
                     // we will attempt to reindex the old doc on a best-effort basis
@@ -815,11 +869,7 @@ void Collection::batch_index(std::vector<index_record>& index_records, std::vect
             } else {
                 // remove flattened field values before storing on disk
                 remove_flat_fields(index_record.doc);
-                for(auto& field: fields) {
-                    if(!field.store) {
-                        index_record.doc.erase(field.name);
-                    }
-                }
+                for(const auto& field_name: nonstored_fields) index_record.doc.erase(field_name);
                 const std::string& seq_id_str = std::to_string(index_record.seq_id);
                 const std::string& serialized_json = index_record.doc.dump(-1, ' ', false,
                                                                            nlohmann::detail::error_handler_t::ignore);
@@ -827,6 +877,7 @@ void Collection::batch_index(std::vector<index_record>& index_records, std::vect
                 rocksdb::WriteBatch batch;
                 batch.Put(get_doc_id_key(index_record.doc["id"]), seq_id_str);
                 batch.Put(get_seq_id_key(index_record.seq_id), serialized_json);
+                if(version != 0) batch.Put(get_doc_version_key(index_record.doc["id"]), std::to_string(version));
                 bool write_ok = store->batch_write(batch);
 
                 if(!write_ok) {
