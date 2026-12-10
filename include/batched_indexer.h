@@ -105,7 +105,7 @@ private:
 
     int64_t last_chunk_log_index(uint64_t req_id, uint32_t num_chunks);
 
-    void apply_request(uint64_t req_id, uint64_t dequeued_us, int64_t version,
+    void apply_request(uint64_t req_id, int64_t version,
                        const std::function<void()>& wait_for_turn);
 
 public:

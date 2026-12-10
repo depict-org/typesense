@@ -201,8 +201,9 @@ int64_t BatchedIndexer::last_chunk_log_index(uint64_t req_id, uint32_t num_chunk
     return nlohmann::json::parse(chunk).value("log_index", int64_t(0));
 }
 
-void BatchedIndexer::apply_request(uint64_t req_id, uint64_t dequeued_us, int64_t version,
+void BatchedIndexer::apply_request(uint64_t req_id, int64_t version,
                                    const std::function<void()>& wait_for_turn) {
+    const auto dequeued_us = request_time_us();
     std::unique_lock mlk(mutex);
     auto req_res_map_it = req_res_map.find(req_id);
     if(req_res_map_it == req_res_map.end()) {
@@ -345,7 +346,6 @@ void BatchedIndexer::run() {
                 uint64_t req_id = queue.front();
                 queue.pop_front();
                 qlk.unlock();
-                const auto dequeued_us = request_time_us();
 
                 std::shared_ptr<http_req> req;
                 int64_t version;
@@ -367,14 +367,14 @@ void BatchedIndexer::run() {
                     std::unique_lock lk(queue_mutex.mcv);
                     queue_mutex.cv.wait(lk, [&] { return queue_mutex.in_flight.empty(); });
                     lk.unlock();
-                    apply_request(req_id, dequeued_us, 0, {});
+                    apply_request(req_id, 0, {});
                     continue;
                 }
                 std::unique_lock lk(queue_mutex.mcv);
                 const auto ticket = queue_mutex.next_ticket++;
                 queue_mutex.in_flight.insert(ticket);
                 lk.unlock();
-                apply_pool.enqueue([this, req_id, dequeued_us, version, ticket, &queue_mutex] {
+                apply_pool.enqueue([this, req_id, version, ticket, &queue_mutex] {
                     struct Finish {
                         await_t& queue;
                         uint64_t ticket;
@@ -384,7 +384,7 @@ void BatchedIndexer::run() {
                             queue.cv.notify_all();
                         }
                     } finish{queue_mutex, ticket};
-                    apply_request(req_id, dequeued_us, version, [&] {
+                    apply_request(req_id, version, [&] {
                         std::unique_lock lk(queue_mutex.mcv);
                         queue_mutex.cv.wait(lk, [&] { return *queue_mutex.in_flight.begin() == ticket; });
                     });
