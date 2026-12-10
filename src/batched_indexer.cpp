@@ -364,8 +364,10 @@ void BatchedIndexer::run() {
                     num_chunks = it->second.num_chunks;
                 }
                 route_path* route = nullptr;
+                const auto action = req->params.find("action");
                 bool parallel = server->get_route(req->route_hash, &route) &&
-                                route->handler == post_import_documents && req->params["action"] == "upsert";
+                                route->handler == post_import_documents && action != req->params.end() &&
+                                action->second == "upsert";
                 if(parallel) {
                     auto coll = CollectionManager::get_instance().get_collection(req->params["collection"]);
                     parallel = coll != nullptr && !coll->has_references();
