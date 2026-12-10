@@ -2,6 +2,11 @@
 #include "core_api.h"
 #include "thread_local_vars.h"
 #include "collection_manager.h"
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 BatchedIndexer::BatchedIndexer(HttpServer* server, Store* store, Store* meta_store, const size_t num_threads,
                                const Config& config, const std::atomic<bool>& skip_writes):
@@ -194,11 +199,15 @@ std::string BatchedIndexer::get_collection_name(const std::shared_ptr<http_req>&
 
 int64_t BatchedIndexer::last_chunk_log_index(uint64_t req_id, uint32_t num_chunks) {
     std::string chunk;
-    if(num_chunks == 0 || store->get(get_req_prefix_key(req_id) +
-            StringUtils::serialize_uint32_t(num_chunks - 1), chunk) == StoreStatus::NOT_FOUND) {
-        return 0; // Last chunk applied before the snapshot; its range was already deleted.
-    }
-    return nlohmann::json::parse(chunk).value("log_index", int64_t(0));
+    if(num_chunks == 0) return 0;
+    const auto status = store->get(get_req_prefix_key(req_id) +
+            StringUtils::serialize_uint32_t(num_chunks - 1), chunk);
+    if(status == StoreStatus::NOT_FOUND) return 0; // Already applied, or a missing chunk: serialize safely.
+    try {
+        if(status != StoreStatus::ERROR) return nlohmann::json::parse(chunk).value("log_index", int64_t(0));
+    } catch(const std::exception&) {}
+    LOG(ERROR) << "Could not read the last-chunk log index for request " << req_id << "; it will apply serially.";
+    return -1;
 }
 
 void BatchedIndexer::apply_request(uint64_t req_id, int64_t version,
@@ -331,7 +340,7 @@ void BatchedIndexer::apply_request(uint64_t req_id, int64_t version,
 void BatchedIndexer::run() {
     LOG(INFO) << "Starting batch indexer with " << num_threads << " threads.";
     ThreadPool* thread_pool = new ThreadPool(num_threads);
-    ThreadPool apply_pool(num_threads);
+    ThreadPool apply_pool(num_threads, true);
     skip_index_iter = meta_store->scan(SKIP_INDICES_PREFIX, skip_index_iter_upper_bound);
     populate_skip_index();
 
@@ -372,20 +381,25 @@ void BatchedIndexer::run() {
                     auto coll = CollectionManager::get_instance().get_collection(req->params["collection"]);
                     parallel = coll != nullptr && !coll->has_references();
                 }
-                if(!parallel) {
+                const auto version = parallel ? last_chunk_log_index(req_id, num_chunks) : 0;
+                if(!parallel || version <= 0) {
                     std::unique_lock lk(queue_mutex.mcv);
                     queue_mutex.cv.wait(lk, [&] { return queue_mutex.in_flight.empty(); });
                     lk.unlock();
                     apply_request(req_id, 0, {});
                     continue;
                 }
-                const auto version = last_chunk_log_index(req_id, num_chunks);
                 std::unique_lock lk(queue_mutex.mcv);
                 queue_mutex.cv.wait(lk, [&] { return queue_mutex.waiting_for_turn == 0; });
                 const auto ticket = queue_mutex.next_ticket++;
                 queue_mutex.in_flight.insert(ticket);
                 lk.unlock();
                 apply_pool.enqueue([this, req_id, version, ticket, &queue_mutex] {
+#ifdef __linux__
+                    if(setpriority(PRIO_PROCESS, syscall(SYS_gettid), 10) != 0) {
+                        LOG(ERROR) << "Could not lower apply-pool thread CPU priority.";
+                    }
+#endif
                     struct Finish {
                         await_t& queue;
                         uint64_t ticket;
