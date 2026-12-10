@@ -491,6 +491,20 @@ TEST_F(EvalMembershipSearchTest, IteratorCompletionRejectsTimeoutAndUninitialize
 
 #if defined(__linux__)
 TEST_F(EvalMembershipSearchTest, DiskFailureRollbackInvalidatesTransientMembership) {
+    const auto original_doc = coll->get("31").get();
+    auto versioned_upsert = [&](const nlohmann::json& doc, int64_t version) {
+        std::vector<std::string> lines = {doc.dump()};
+        nlohmann::json document;
+        auto summary = coll->add_many(lines, document, UPSERT, "", DIRTY_VALUES::REJECT,
+                                     false, false, 200, 60000, 2, nullptr, version);
+        EXPECT_EQ(summary["success"], nlohmann::json::parse(lines[0])["success"]);
+        return summary["success"].get<bool>();
+    };
+    ASSERT_TRUE(versioned_upsert(original_doc, 10));
+    const auto version_key = std::to_string(coll->get_collection_id()) + "_$DV_31";
+    std::string stored_version;
+    ASSERT_EQ(StoreStatus::FOUND, store->get(version_key, stored_version));
+    ASSERT_EQ("10", stored_version);
     eval_membership_cache_t cache;
     expect_parity(params(), cache);
     nlohmann::json original;
@@ -508,13 +522,32 @@ TEST_F(EvalMembershipSearchTest, DiskFailureRollbackInvalidatesTransientMembersh
     nlohmann::json restored;
     ASSERT_TRUE(search(params(), nullptr, restored).ok());
     EXPECT_EQ(original, restored);
+    EXPECT_EQ(original_doc, coll->get("31").get());
+    ASSERT_EQ(StoreStatus::FOUND, store->get(version_key, stored_version));
+    EXPECT_EQ("10", stored_version);
+
+    // Fail the real atomic document + $DV write after indexing the changed document.
+    auto changed_doc = original_doc;
+    changed_doc["available"] = true;
+    changed_doc["tags"] = {"red"};
+    fail_eval_batch = true;
+    ASSERT_FALSE(versioned_upsert(changed_doc, 20));
+    ASSERT_EQ(2, callback_count);
+    expect_invalidated(cache);
+    EXPECT_EQ(original_doc, coll->get("31").get());
+    ASSERT_EQ(StoreStatus::FOUND, store->get(version_key, stored_version));
+    EXPECT_EQ("10", stored_version); // Neither the failed document nor its version reached disk.
+    ASSERT_TRUE(search(params(), nullptr, restored).ok());
+    EXPECT_EQ(original, restored);
+
     fail_eval_batch = true;
     auto inserted = coll->add(R"({"id":"rollback","title":"alpha","n":999,"available":true,"tags":["red"],"group":"rollback","embedding":[1,0]})");
     ASSERT_FALSE(inserted.ok());
-    ASSERT_EQ(2, callback_count);
+    ASSERT_EQ(3, callback_count);
     expect_invalidated(cache);
     ASSERT_TRUE(search(params(), nullptr, restored).ok());
     EXPECT_EQ(original, restored);
+    EXPECT_FALSE(coll->get("rollback").ok());
 }
 #endif
 
