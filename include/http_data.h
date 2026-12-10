@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <algorithm>
 #include <string>
 #include <map>
 #include <vector>
@@ -259,6 +260,47 @@ inline std::string multi_search_log_fields(const std::vector<uint32_t>& search_m
     return fields;
 }
 
+inline std::string slow_log_vector_query(std::string value) {
+    const auto begin = value.find('[', value.find(':'));
+    if(begin == std::string::npos) return value;
+    const auto end = value.find(']', begin + 1);
+    if(end == std::string::npos || value.find_first_not_of(" \t\r\n", begin + 1) >= end) return value;
+    const auto dimensions = 1 + std::count(value.begin() + begin + 1, value.begin() + end, ',');
+    value.replace(begin + 1, end - begin - 1, std::to_string(dimensions) + " floats");
+    return value;
+}
+
+inline std::string slow_log_body_vector_dims(std::string body) {
+    auto string_end = [&](size_t begin) {
+        for(size_t end = begin + 1; end < body.size(); end++) {
+            if(body[end] == '\\') end++;
+            else if(body[end] == '"') return end + 1;
+        }
+        return std::string::npos;
+    };
+    for(size_t pos = 0; (pos = body.find('"', pos)) != std::string::npos;) {
+        const auto end = string_end(pos);
+        if(end == std::string::npos) break;
+        const auto colon = body.find_first_not_of(" \t\r\n", end);
+        if(colon == std::string::npos || body[colon] != ':' ||
+           nlohmann::json::parse(body.substr(pos, end - pos), nullptr, false) != "vector_query") {
+            pos = end;
+            continue;
+        }
+        const auto value = body.find_first_not_of(" \t\r\n", colon + 1);
+        if(value == std::string::npos || body[value] != '"') {
+            pos = end;
+            continue;
+        }
+        const auto value_end = string_end(value);
+        if(value_end == std::string::npos) break;
+        const auto printed = slow_log_vector_query(body.substr(value + 1, value_end - value - 2));
+        body.replace(value + 1, value_end - value - 2, printed);
+        pos = value + printed.size() + 2;
+    }
+    return body;
+}
+
 struct http_req {
     static constexpr const char* AUTH_HEADER = "x-typesense-api-key";
     static constexpr const char* USER_HEADER = "x-typesense-user-id";
@@ -399,7 +441,7 @@ struct http_req {
 
                 for(const auto& kv: params) {
                     if(kv.first != AUTH_HEADER) {
-                        query_string += kv.first + "=" + kv.second + "&";
+                        query_string += kv.first + "=" + (kv.first == "vector_query" ? slow_log_vector_query(kv.second) : kv.second) + "&";
                     }
                 }
 
@@ -419,7 +461,7 @@ struct http_req {
                 LOG(INFO) << "event=slow_request, time=" << ms_since_start << " ms" << timing
                           << multi_search_log_fields(search_ms)
                           << ", client_ip=" << client_ip << ", endpoint=" << full_url_path
-                          << ", body=" << (is_multi_search_query ? body : "");
+                          << ", body=" << (is_multi_search_query ? slow_log_body_vector_dims(body) : "");
             }
         }
 
