@@ -79,11 +79,11 @@ describe(`${Phases.NO_PHASE} parallel collection apply`, () => {
     const states = await Promise.all(ports.map(status));
     leader = ports[states.findIndex(s => s.state === "LEADER")]!;
     expect(leader).toBeDefined();
-  }, 60000);
+  });
   afterAll(async () => {
     await manager?.shutdown();
     if (baseDir) rmSync(baseDir, { recursive: true, force: true });
-  }, 60000);
+  });
 
   it("keeps overlapping values, generated IDs and sequence order through a mid-burst restart and snapshot", async () => {
     const name = "parallel_versions";

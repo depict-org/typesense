@@ -565,7 +565,7 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
                 if(status == StoreStatus::ERROR) claim_error = "Could not read document version.";
                 stale = status == StoreStatus::FOUND && version < std::stoll(stored);
             }
-            return !stale && claim_error.empty();
+            return claim_error.empty();
         };
         auto doc_seq_id_op = to_doc(json_line, document, operation, dirty_values, id, claim_id, allocation_ready);
         if(!claim_error.empty()) doc_seq_id_op = Option<doc_seq_id_t>(500, claim_error);
@@ -681,7 +681,7 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
             if(import_timing) {
                 // Preparation includes parsing, old-document reads and schema detection, excluding copying/waits.
                 import_timing->prep_us = request_time_us() - batch_start_us - import_timing->schema_copy_us -
-                                         import_timing->lock_wait_us;
+                                         import_timing->lock_wait_us - import_timing->persist_us;
             }
             batch_index(index_records, json_lines, num_indexed, return_doc, return_id, remote_embedding_batch_size,
                         remote_embedding_timeout_ms, remote_embedding_num_tries, import_timing, version);
