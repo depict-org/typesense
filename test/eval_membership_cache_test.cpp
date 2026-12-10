@@ -500,7 +500,7 @@ TEST_F(EvalMembershipSearchTest, DiskFailureRollbackInvalidatesTransientMembersh
         ++callback_count;
         expect_invalidated(cache); // Observe the actual changed in-memory state.
     };
-    fail_eval_insert = true;
+    fail_eval_batch = true;
     auto updated = coll->add(R"({"id":"31","available":true,"tags":["red"]})", UPDATE);
     ASSERT_FALSE(updated.ok());
     ASSERT_EQ(1, callback_count);

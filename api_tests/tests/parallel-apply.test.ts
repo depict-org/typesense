@@ -44,7 +44,8 @@ describe(`${Phases.NO_PHASE} parallel collection apply`, () => {
         const states = await Promise.all(ports.map(status));
         const health = await Promise.all(ports.map(port => request(port, "/health")));
         if (health.every(res => res.ok) &&
-            states.every(s => s.queued_writes === 0 && s.committed_index === states[0].committed_index)) return;
+            states.every(s => s.queued_writes === 0 && s.known_applied_index === s.committed_index &&
+                              s.committed_index === states[0].committed_index)) return;
       } catch {}
       await Bun.sleep(100);
     }
