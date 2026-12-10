@@ -18,6 +18,22 @@ bool prepare_body(Request&, long) {
 }
 }
 
+TEST(HttpDataTest, SlowLogReplacesInlineVectorsWithDimensions) {
+    // A 1,024-float body made the slow line 10 KB+ and was cut by the log pipeline.
+    std::string vector = "embedding:([";
+    for(size_t i = 0; i < 1024; i++) vector += i ? ",0.123456789" : "0.123456789";
+    vector += "], k:512)";
+    const std::string shortened = "embedding:([1024 floats], k:512)";
+    const std::string prefix = R"({ "searches": [{"q":"linen [1,2] \"vector_query\": \"keep\"","filter_by":"tag:=[1,2]","vector_query" : ")";
+    const std::string suffix = R"("}], "q":"keep [8,9]" })";
+    const std::string body = prefix + vector + suffix;
+
+    ASSERT_GT(body.size(), 10 * 1024);
+    ASSERT_EQ(shortened, slow_log_vector_query(vector));
+    ASSERT_EQ(prefix + shortened + suffix, slow_log_body_vector_dims(body));
+    ASSERT_EQ("embedding:([], queries:[linen])", slow_log_vector_query("embedding:([], queries:[linen])"));
+}
+
 TEST(HttpDataTest, StreamedUtf8SurvivesEveryByteBoundary) {
     // Includes two-, three- and four-byte code points and a JSONL boundary.
     const std::string body = u8"{\"id\":\"1\",\"text\":\"åäöéü€漢🙂\"}\n{\"id\":\"2\",\"text\":\"🚀\"}";
