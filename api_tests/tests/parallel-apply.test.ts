@@ -128,6 +128,40 @@ describe(`${Phases.NO_PHASE} parallel collection apply`, () => {
     for (const doc of existing) expect(docs.find(d => d.id === doc.id)?.title).toBe("newest");
   }, 180000);
 
+  it("keeps a later upsert when an older multi-chunk import finishes last", async () => {
+    const name = "parallel_stale_order";
+    await create(name);
+    await imported(name, [{ id: "prefix", title: "seed" }, { id: "target", title: "seed" }]);
+    await settled();
+    // The first response headers require the older request's last chunk to be committed.
+    // Leave its large return_doc response unread: backpressure parks the older apply while
+    // a free worker finishes the later update to a disjoint, already-existing target.
+    const olderDocs = [
+      ...Array.from({ length: 8192 }, () => ({ id: "prefix", title: "work ".repeat(512) })),
+      { id: "prefix", title: "prefix-done" },
+      { id: "target", title: "version-10" },
+    ];
+    const older = await request(leader,
+      `/collections/${name}/documents/import?action=upsert&return_doc=true`, {
+        method: "POST", body: olderDocs.map(doc => JSON.stringify(doc)).join("\n"),
+      });
+    try {
+      await imported(name, [{ id: "target", title: "version-20" }]);
+      // Prove the older request has not reached its target yet; a serial execution must fail.
+      const prefix = await request(leader, `/collections/${name}/documents/prefix`);
+      expect(prefix.status).toBe(200);
+      expect((await prefix.json() as { title: string }).title).not.toBe("prefix-done");
+    } finally {
+      await readImport(older); // Release backpressure and let the older target line apply last.
+    }
+    await settled();
+    for (const port of ports) {
+      const target = await request(port, `/collections/${name}/documents/target`);
+      expect(target.status).toBe(200);
+      expect((await target.json() as { title: string }).title).toBe("version-20");
+    }
+  }, 180000);
+
   it("drains imports before drop and recreate without old documents in the new collection", async () => {
     leader = ports[(await Promise.all(ports.map(status))).findIndex(s => s.state === "LEADER")]!;
     const name = "parallel_drop";
