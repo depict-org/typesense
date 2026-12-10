@@ -532,7 +532,9 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
     std::set<std::string> batch_doc_ids;
     auto release_claims = [&] {
         std::lock_guard lk(document_claim_mutex);
-        for(const auto& doc_id: batch_doc_ids) document_claims.erase(doc_id);
+        if(version != 0) {
+            for(const auto& doc_id: batch_doc_ids) document_claims.erase(doc_id);
+        }
         batch_doc_ids.clear();
         document_claim_cv.notify_all();
     };
@@ -541,6 +543,7 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
         ~Release() { release(); }
     } release_on_exit{release_claims};
     bool allocation_ready = !wait_for_turn;
+    bool found_batch_new_field = false;
 
     for(size_t i=0; i < json_lines.size(); i++) {
         const std::string & json_line = json_lines[i];
@@ -550,6 +553,10 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
             if(batch_doc_ids.count(doc_id)) {
                 repeated_doc = true;
                 return false;
+            }
+            if(version == 0) {
+                batch_doc_ids.insert(doc_id);
+                return true; // Barrier/reference writes retain their serial path, including recursive updates.
             }
             {
                 std::lock_guard lk(document_claim_mutex);
@@ -655,6 +662,7 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
             for(auto& new_field: new_fields) {
                 if(search_schema.find(new_field.name) == search_schema.end()) {
                     found_new_field = true;
+                    found_batch_new_field = true;
                     search_schema.emplace(new_field.name, new_field);
                     fields.emplace_back(new_field);
                     if(new_field.nested) {
@@ -665,10 +673,6 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
 
             if(found_new_field) {
                 index->refresh_schemas(new_fields, {});
-                // The schema and its persisted metadata must advance under the same lock.
-                const auto persist_start_us = import_timing ? request_time_us() : 0;
-                persist_collection_meta();
-                if(import_timing) import_timing->persist_us += request_time_us() - persist_start_us;
             }
         }
 
@@ -681,10 +685,18 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
             if(import_timing) {
                 // Preparation includes parsing, old-document reads and schema detection, excluding copying/waits.
                 import_timing->prep_us = request_time_us() - batch_start_us - import_timing->schema_copy_us -
-                                         import_timing->lock_wait_us - import_timing->persist_us;
+                                         import_timing->lock_wait_us;
             }
             batch_index(index_records, json_lines, num_indexed, return_doc, return_id, remote_embedding_batch_size,
                         remote_embedding_timeout_ms, remote_embedding_num_tries, import_timing, version);
+
+            if(found_batch_new_field) {
+                const auto persist_start_us = import_timing ? request_time_us() : 0;
+                std::unique_lock lock(mutex);
+                persist_collection_meta();
+                found_batch_new_field = false;
+                if(import_timing) import_timing->persist_us += request_time_us() - persist_start_us;
+            }
 
             // to return the document for the single doc add cases
             if(index_records.size() == 1) {
