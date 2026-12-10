@@ -252,6 +252,13 @@ public:
     }
 };
 
+inline std::string multi_search_log_fields(const std::vector<uint32_t>& search_ms) {
+    if(search_ms.empty()) return "";
+    std::string fields = ", searches=" + std::to_string(search_ms.size()) + ", search_ms=";
+    for(size_t i = 0; i < search_ms.size(); i++) fields += (i ? "/" : "") + std::to_string(search_ms[i]);
+    return fields;
+}
+
 struct http_req {
     static constexpr const char* AUTH_HEADER = "x-typesense-api-key";
     static constexpr const char* USER_HEADER = "x-typesense-user-id";
@@ -286,6 +293,7 @@ struct http_req {
     int64_t import_version = 0;
     std::function<void()> import_wait_for_turn;
     RequestWaits waits;
+    std::vector<uint32_t> search_ms;
 
     // Monotonic, process-local import queue measurements; not serialized.
     uint64_t import_enqueue_us = 0, import_queue_wait_us = 0;
@@ -409,6 +417,7 @@ struct http_req {
 
                 // NOTE: we log the `body` ONLY for multi-search query
                 LOG(INFO) << "event=slow_request, time=" << ms_since_start << " ms" << timing
+                          << multi_search_log_fields(search_ms)
                           << ", client_ip=" << client_ip << ", endpoint=" << full_url_path
                           << ", body=" << (is_multi_search_query ? body : "");
             }

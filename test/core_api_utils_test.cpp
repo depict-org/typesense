@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <regex>
 #include "collection.h"
 #include <vector>
 #include <collection_manager.h>
@@ -299,6 +300,23 @@ TEST_F(CoreAPIUtilsTest, MultiSearchEmbeddedKeys) {
     req->embedded_params_vec[0].erase("limit_multi_searches");
     ASSERT_TRUE(post_multi_search(req, res));
 
+}
+
+TEST_F(CoreAPIUtilsTest, SlowLogTimesEachMultiSearchLeg) {
+    auto req = std::make_shared<http_req>();
+    auto res = std::make_shared<http_res>(nullptr);
+    req->body = R"({"searches":[
+        {"collection":"conversation_store","q":"*"},
+        {"collection":"conversation_store","q":"*"},
+        {"collection":"missing_collection","q":"*"}
+    ]})";
+    req->embedded_params_vec.assign(3, nlohmann::json::object());
+
+    ASSERT_TRUE(post_multi_search(req, res));
+    ASSERT_EQ(3, req->search_ms.size());
+    ASSERT_TRUE(std::regex_match(multi_search_log_fields(req->search_ms),
+                                std::regex(R"(, searches=3, search_ms=\d+/\d+/\d+)")));
+    ASSERT_EQ("", multi_search_log_fields({}));
 }
 
 TEST_F(CoreAPIUtilsTest, SearchEmbeddedPresetKey) {
