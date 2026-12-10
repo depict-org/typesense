@@ -283,7 +283,7 @@ inline std::string slow_log_body_vector_dims(std::string body) {
         if(end == std::string::npos) break;
         const auto colon = body.find_first_not_of(" \t\r\n", end);
         if(colon == std::string::npos || body[colon] != ':' ||
-           nlohmann::json::parse(body.substr(pos, end - pos), nullptr, false) != "vector_query") {
+           body.compare(pos, end - pos, "\"vector_query\"") != 0) {
             pos = end;
             continue;
         }
