@@ -214,7 +214,6 @@ void BatchedIndexer::apply_request(uint64_t req_id, int64_t version,
     req_res_t& orig_req_res = req_res_map_it->second;
     mlk.unlock();
     orig_req_res.req->import_version = version;
-    orig_req_res.req->import_wait_for_turn = wait_for_turn;
 
     // scan db for all logs associated with request
     const std::string& req_key_prefix = get_req_prefix_key(req_id);
@@ -246,6 +245,13 @@ void BatchedIndexer::apply_request(uint64_t req_id, int64_t version,
 
     while(iter->Valid() && iter->key().starts_with(req_key_prefix)) {
         std::shared_lock slk(pause_mutex); // used for snapshot
+        if(wait_for_turn) orig_req->import_wait_for_turn = [&] {
+            // Before the first turn wait, only existing-ID versioned upserts ran in this chunk.
+            // prev_body and next_chunk_index still mark its start, so snapshots can replay them.
+            slk.unlock();
+            wait_for_turn();
+            slk.lock();
+        };
         orig_req->body = prev_body;
         orig_req->load_from_json(iter->value().ToString());
 
@@ -299,6 +305,7 @@ void BatchedIndexer::apply_request(uint64_t req_id, int64_t version,
 
         end:
 
+        orig_req->import_wait_for_turn = {};
         queued_writes--;
         orig_req_res.next_chunk_index++;
         iter->Next();
@@ -348,13 +355,13 @@ void BatchedIndexer::run() {
                 qlk.unlock();
 
                 std::shared_ptr<http_req> req;
-                int64_t version;
+                uint32_t num_chunks;
                 {
                     std::lock_guard lk(mutex);
                     auto it = req_res_map.find(req_id);
                     if(it == req_res_map.end()) continue;
                     req = it->second.req;
-                    version = last_chunk_log_index(req_id, it->second.num_chunks);
+                    num_chunks = it->second.num_chunks;
                 }
                 route_path* route = nullptr;
                 bool parallel = server->get_route(req->route_hash, &route) &&
@@ -370,7 +377,9 @@ void BatchedIndexer::run() {
                     apply_request(req_id, 0, {});
                     continue;
                 }
+                const auto version = last_chunk_log_index(req_id, num_chunks);
                 std::unique_lock lk(queue_mutex.mcv);
+                queue_mutex.cv.wait(lk, [&] { return queue_mutex.waiting_for_turn == 0; });
                 const auto ticket = queue_mutex.next_ticket++;
                 queue_mutex.in_flight.insert(ticket);
                 lk.unlock();
@@ -386,7 +395,10 @@ void BatchedIndexer::run() {
                     } finish{queue_mutex, ticket};
                     apply_request(req_id, version, [&] {
                         std::unique_lock lk(queue_mutex.mcv);
+                        ++queue_mutex.waiting_for_turn;
                         queue_mutex.cv.wait(lk, [&] { return *queue_mutex.in_flight.begin() == ticket; });
+                        --queue_mutex.waiting_for_turn;
+                        queue_mutex.cv.notify_all();
                     });
                 });
             }

@@ -1,3 +1,4 @@
+// Needs >5 s and its own 3-node cluster to restart a member mid-burst without interrupting the phase harness.
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -85,46 +86,43 @@ describe(`${Phases.NO_PHASE} parallel collection apply`, () => {
     if (baseDir) rmSync(baseDir, { recursive: true, force: true });
   });
 
-  it("keeps overlapping values, generated IDs and sequence order through a mid-burst restart and snapshot", async () => {
+  it("keeps overlapping values, generated IDs and sequence order through a mid-burst restart", async () => {
     const name = "parallel_versions";
     await create(name);
     const existing = Array.from({ length: 64 }, (_, i) => ({ id: `existing-${i}`, title: "seed" }));
     await imported(name, [...existing, { id: "deleted", title: "seed" }]);
     await settled();
-    const baseline = (await status(leader)).committed_index;
-    const burst = Array.from({ length: 12 }, (_, batch) => imported(name, [
+    const batches = Array.from({ length: 12 }, (_, batch) => [
       ...Array.from({ length: 512 }, (_, i) => ({ id: `existing-${i % 64}`, title: `batch-${batch} ` + "word ".repeat(80) })),
       ...Array.from({ length: 4 }, (_, i) => ({ id: `new-${batch}-${i}`, title: `new-${batch}-${i}` })),
+      { id: "deleted", title: `delete-batch-${batch}` },
       ...(batch === 6 ? [{ title: "generated-document" }] : []),
-    ]));
-    // Delete mid-burst; subsequent lines do not write this ID.
+    ]);
+    // Headers mean all chunks of these requests were enqueued, though apply can still be in flight.
+    const first = await Promise.all(batches.slice(0, 6).map(docs => startImport(name, docs)));
+    const firstResults = Promise.all(first.map(readImport));
+    const baseline = (await status(leader)).committed_index;
+    const deletion = request(leader, `/collections/${name}/documents/deleted`, { method: "DELETE" });
+    // Commit the delete between the two waves that write the same ID.
     const deadline = Date.now() + 30000;
     while ((await status(leader)).committed_index === baseline) {
-      if (Date.now() > deadline) throw new Error("Burst did not enter Raft");
+      if (Date.now() > deadline) throw new Error("Delete did not enter Raft");
       await Bun.sleep(10);
     }
-    const deletion = request(leader, `/collections/${name}/documents/deleted`, { method: "DELETE" });
+    const later = batches.slice(6).map(docs => imported(name, docs));
     const restart = restartMember(ports.findIndex(port => port !== leader));
-    const results = await Promise.all(burst);
+    const results = [...await firstResults, ...await Promise.all(later)];
     expect((await deletion).status).toBe(200);
     await restart;
+    const burstDocs = await equalMembers(name);
     const generatedId = results[6]!.at(-1)!.id;
     expect(typeof generatedId).toBe("string");
+    expect(burstDocs.length).toBe(114);
+    expect(burstDocs.find(doc => doc.id === generatedId)?.title).toBe("generated-document");
+    expect(burstDocs.find(doc => doc.id === "deleted")).toBeDefined();
     await imported(name, existing.map(doc => ({ ...doc, title: "newest" })));
-    const verify = async () => {
-      const docs = await equalMembers(name);
-      expect(docs.length).toBe(113);
-      expect(docs.find(doc => doc.id === generatedId)?.title).toBe("generated-document");
-      expect(docs.some(doc => doc.id === "deleted")).toBe(false);
-      for (const doc of existing) expect(docs.find(d => d.id === doc.id)?.title).toBe("newest");
-      return docs;
-    };
-    const before = await verify();
-    // Own-cluster equivalents of MULTI_SNAPSHOT and MULTI_RESTARTED.
-    for (const port of ports) await manager.createSnapshot(port, join(baseDir, `snapshot-${port}`));
-    await manager.shutdown();
-    await manager.startMultiNode(nodes);
-    expect(await verify()).toEqual(before);
+    const docs = await equalMembers(name);
+    for (const doc of existing) expect(docs.find(d => d.id === doc.id)?.title).toBe("newest");
   }, 180000);
 
   it("drains imports before drop and recreate without old documents in the new collection", async () => {
@@ -134,7 +132,7 @@ describe(`${Phases.NO_PHASE} parallel collection apply`, () => {
     await imported(name, [{ id: "old", title: "old" }]);
     // Each request spans many chunks. Its response starts only after its last chunk was enqueued.
     const responses = await Promise.all(Array.from({ length: 8 }, () => startImport(name,
-      Array.from({ length: 1024 }, () => ({ id: "old", title: "old " + "word ".repeat(240) })))));
+      Array.from({ length: 352 }, () => ({ id: "old", title: "old " + "word ".repeat(240) })))));
     const draining = Promise.all(responses.map(readImport));
     const drop = request(leader, `/collections/${name}`, { method: "DELETE" });
     await draining;

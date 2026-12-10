@@ -39,6 +39,7 @@ private:
         std::mutex mcv;
         std::condition_variable cv;
         uint64_t next_ticket = 0;
+        size_t waiting_for_turn = 0;
         std::set<uint64_t> in_flight;
     };
 

@@ -566,7 +566,7 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
                 }
                 batch_doc_ids.insert(doc_id);
             }
-            if(version != 0) {
+            if(version != 0 && document.contains("id")) {
                 std::string stored;
                 const auto status = store->get(get_doc_version_key(doc_id), stored);
                 if(status == StoreStatus::ERROR) claim_error = "Could not read document version.";
@@ -652,6 +652,11 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
         }
 
         if(!new_fields.empty()) {
+            if(!allocation_ready) {
+                needs_turn = repeated_doc = true;
+                i--;
+                goto do_batched_index;
+            }
             const auto schema_wait_start_us = import_timing ? request_time_us() : 0;
             std::unique_lock lock(mutex);
             if(import_timing) {
@@ -687,8 +692,10 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
                 import_timing->prep_us = request_time_us() - batch_start_us - import_timing->schema_copy_us -
                                          import_timing->lock_wait_us;
             }
-            batch_index(index_records, json_lines, num_indexed, return_doc, return_id, remote_embedding_batch_size,
-                        remote_embedding_timeout_ms, remote_embedding_num_tries, import_timing, version);
+            if(!index_records.empty()) {
+                batch_index(index_records, json_lines, num_indexed, return_doc, return_id, remote_embedding_batch_size,
+                            remote_embedding_timeout_ms, remote_embedding_num_tries, import_timing, version);
+            }
 
             if(found_batch_new_field) {
                 const auto persist_start_us = import_timing ? request_time_us() : 0;
