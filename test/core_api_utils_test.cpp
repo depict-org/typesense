@@ -313,7 +313,6 @@ TEST_F(CoreAPIUtilsTest, SlowLogTimesEachMultiSearchLeg) {
     req->embedded_params_vec.assign(3, nlohmann::json::object());
 
     ASSERT_TRUE(post_multi_search(req, res));
-    ASSERT_EQ(3, req->search_ms.size());
     ASSERT_TRUE(std::regex_match(multi_search_log_fields(req->search_ms),
                                 std::regex(R"(, searches=3, search_ms=\d+/\d+/\d+)")));
     ASSERT_EQ("", multi_search_log_fields({}));

@@ -255,7 +255,7 @@ public:
 inline std::string multi_search_log_fields(const std::vector<uint32_t>& search_ms) {
     if(search_ms.empty()) return "";
     std::string fields = ", searches=" + std::to_string(search_ms.size()) + ", search_ms=";
-    for(size_t i = 0; i < search_ms.size(); i++) fields += (i ? "/" : "") + std::to_string(search_ms[i]);
+    for(size_t search_index = 0; search_index < search_ms.size(); search_index++) fields += (search_index ? "/" : "") + std::to_string(search_ms[search_index]);
     return fields;
 }
 
