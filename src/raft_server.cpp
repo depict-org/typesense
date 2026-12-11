@@ -1,5 +1,6 @@
 #include "store.h"
 #include "raft_server.h"
+#include <braft/snapshot_throttle.h>
 #include <butil/files/file_enumerator.h>
 #include <thread>
 #include <algorithm>
@@ -28,6 +29,17 @@ void ReplicationClosure::Run() {
     // Auto delete `this` after Run()
     std::unique_ptr<ReplicationClosure> self_guard(this);
 }
+
+// Only receiving an InstallSnapshot latches health; saves and throughput pass through unchanged.
+class CatchupSnapshotThrottle : public braft::SnapshotThrottle {
+    std::atomic<int64_t>& target;
+public:
+    explicit CatchupSnapshotThrottle(std::atomic<int64_t>& target) : target(target) {}
+    size_t throttled_by_throughput(int64_t bytes) override { return bytes; }
+    bool add_one_more_task(bool leader) override { if(!leader) target.store(0); return true; }
+    void finish_one_task(bool) override {}
+    int64_t get_retry_interval_ms() override { return 1000; }
+};
 
 // State machine implementation
 
@@ -104,6 +116,8 @@ int ReplicationState::start(const butil::EndPoint & peering_endpoint, const int 
     node_options.fsm = this;
     node_options.node_owns_fsm = false;
     node_options.filter_before_copy_remote = true;
+    scoped_refptr<braft::SnapshotThrottle> catchup_throttle(new CatchupSnapshotThrottle(catchup_target_index));
+    node_options.snapshot_throttle = &catchup_throttle;
     std::string prefix = "local://" + raft_dir;
     node_options.log_uri = prefix + "/" + log_dir_name;
     node_options.raft_meta_uri = prefix + "/" + meta_dir_name;
@@ -716,6 +730,7 @@ int ReplicationState::on_snapshot_load(braft::SnapshotReader* reader) {
     CHECK(!node || !node->is_leader()) << "Leader is not supposed to load snapshot";
     lock.unlock();
 
+    catchup_target_index.store(0);
     LOG(INFO) << "on_snapshot_load";
 
     // ensures that reads and writes are rejected, as `store->reload()` unique locks the DB handle
@@ -746,6 +761,7 @@ int ReplicationState::on_snapshot_load(braft::SnapshotReader* reader) {
 
     bool init_db_status = init_db();
 
+    catchup_target_index.store(0);
     return init_db_status;
 }
 
@@ -801,6 +817,16 @@ void ReplicationState::refresh_nodes(const std::string & nodes, const size_t raf
 }
 
 void ReplicationState::refresh_catchup_status(bool log_msg) {
+    int64_t applied = -1;
+    std::string status_read = "the leader /status read was not attempted because this member is not initialized";
+    auto log_latch = [&](void*) {
+        auto target = catchup_target_index.load();
+        if(target >= 0) LOG(WARNING) << "health stays 503 until this member has applied the leader's commit index "
+            << (target > 0 ? std::to_string(target) : "unknown")
+            << "; applied " << (applied >= 0 ? std::to_string(applied) : "unknown")
+            << "; " << status_read;
+    };
+    std::unique_ptr<void, decltype(log_latch)> latch_log(this, log_latch);
     std::shared_lock lock(node_mutex);
     if(node == nullptr ) {
         read_caught_up = write_caught_up = false;
@@ -810,6 +836,7 @@ void ReplicationState::refresh_catchup_status(bool log_msg) {
     bool is_leader = node->is_leader();
     bool leader_or_follower = (is_leader || !node->leader_id().is_empty());
     if(!leader_or_follower) {
+        status_read = "the leader /status read was not attempted because this member does not know a Raft leader yet";
         read_caught_up = write_caught_up = false;
         return ;
     }
@@ -818,6 +845,15 @@ void ReplicationState::refresh_catchup_status(bool log_msg) {
     node->get_status(&n_status);
     lock.unlock();
 
+    applied = n_status.known_applied_index;
+    status_read = "the leader /status read was skipped because the local catch-up check is not ready";
+    auto update_target = [&](int64_t committed) {
+        int64_t target = catchup_target_index.load();
+        int64_t next = next_catchup_target(target, is_leader, committed, applied);
+        if(target >= 0 && catchup_target_index.compare_exchange_strong(target, next) && next < 0)
+            LOG(INFO) << "caught up to leader commit " << (target > 0 ? target : committed);
+    };
+    if(is_leader) update_target(n_status.committed_index);
     // `known_applied_index` guaranteed to be atleast 1 if raft log is available (after snapshot loading etc.)
     if(n_status.known_applied_index == 0) {
         LOG_IF(ERROR, log_msg) << "Node not ready yet (known_applied_index is 0).";
@@ -870,6 +906,7 @@ void ReplicationState::refresh_catchup_status(bool log_msg) {
     lock.lock();
 
     if(node->leader_id().is_empty()) {
+        status_read = "the leader /status read was not attempted because this member no longer knows a Raft leader";
         LOG(ERROR) << "Could not get leader status, as node does not have a leader!";
         return ;
     }
@@ -884,10 +921,13 @@ void ReplicationState::refresh_catchup_status(bool log_msg) {
     std::map<std::string, std::string> res_headers;
     long status_code = HttpClient::get_response(url, api_res, res_headers, {}, 5*1000, true);
     if(status_code == 200) {
+        status_read = "the leader /status response could not be parsed";
         // compare leader's applied log with local applied to see if we are lagging
         nlohmann::json leader_status = nlohmann::json::parse(api_res);
         if(leader_status.contains("committed_index")) {
             int64_t leader_committed_index = leader_status["committed_index"].get<int64_t>();
+            status_read = "the leader /status read succeeded";
+            update_target(leader_committed_index);
             if(leader_committed_index <= n_status.committed_index) {
                 // this can happen due to network latency in making the /status call
                 // we will refrain from changing current status
@@ -896,10 +936,13 @@ void ReplicationState::refresh_catchup_status(bool log_msg) {
             this->read_caught_up = ((leader_committed_index - n_status.committed_index) < healthy_read_lag);
         } else {
             // we will refrain from changing current status
+            status_read = "the leader /status response did not contain committed_index";
             LOG(ERROR) << "Error, `committed_index` key not found in /status response from leader.";
         }
     } else {
         // we will again refrain from changing current status
+        status_read = "the last leader /status read failed: HTTP " + std::to_string(status_code) +
+            (status_code == 408 ? " (or a client timeout)" : (status_code == 500 ? " (or a transport error)" : ""));
         LOG(ERROR) << "Error, /status end-point returned bad status code " << status_code;
     }
 }
@@ -922,8 +965,8 @@ ReplicationState::ReplicationState(HttpServer* server, BatchedIndexer* batched_i
 }
 
 bool ReplicationState::is_alive() const {
-    // for general health check we will only care about the `read_caught_up` threshold
-    return read_caught_up;
+    // Startup/install catch-up is required in addition to the existing read threshold.
+    return read_caught_up && catchup_target_index.load() < 0;
 }
 
 uint64_t ReplicationState::node_state() const {

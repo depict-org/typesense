@@ -122,3 +122,10 @@ TEST(Hostname2IPStrTest, PublicHostnames) {
             << "ipv4.test-ipv6.com did not resolve to IPv4: " << ipv4_result;
     }
 }
+
+TEST(RaftServerTest, HealthCatchupLatch) {
+    EXPECT_EQ(221875075, ReplicationState::next_catchup_target(0, false, 221875075, 221862431));
+    EXPECT_EQ(-1, ReplicationState::next_catchup_target(221875075, false, 221950000, 221875075));
+    EXPECT_EQ(-1, ReplicationState::next_catchup_target(-1, false, 221950000, 221862431));
+    EXPECT_EQ(-1, ReplicationState::next_catchup_target(0, true, 221875075, 221862431));
+}
