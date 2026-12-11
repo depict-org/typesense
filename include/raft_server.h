@@ -127,6 +127,7 @@ private:
     const size_t num_collections_parallel_load;
     const size_t num_documents_parallel_load;
 
+    std::atomic<int64_t> catchup_target_index{0}; // -1 clear; 0 awaiting target; >0 fixed leader commit
     std::atomic<bool> read_caught_up;
     std::atomic<bool> write_caught_up;
 
@@ -195,6 +196,11 @@ public:
         return write_caught_up;
     }
 
+    static int64_t next_catchup_target(int64_t target, bool leader, int64_t committed, int64_t applied) {
+        if(leader || target < 0) return -1;
+        if(target == 0) target = committed;
+        return target > 0 && applied >= target ? -1 : target;
+    }
     bool is_alive() const;
 
     uint64_t node_state() const;
