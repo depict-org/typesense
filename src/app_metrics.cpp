@@ -19,6 +19,9 @@ void AppMetrics::increment_write_metrics(uint64_t route_hash, uint64_t duration)
 }
 
 void AppMetrics::get(const std::string& rps_key, const std::string& latency_key, nlohmann::json& result) const {
+    import_batch_total.add_to(result, "import_batch_total_ms");
+    import_batch_lock_wait.add_to(result, "import_batch_lock_wait_ms");
+    import_batch_queue_wait.add_to(result, "import_batch_queue_wait_ms");
     std::shared_lock lock(mutex);
 
     uint64_t total_counts = 0;
