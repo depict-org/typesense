@@ -1178,6 +1178,7 @@ nlohmann::json ReplicationState::get_status() {
     return status;
 }
 
+// Prevent unbounded log growth behind a dead peer; owner: Paris Typesense track; delete when a bounded retention policy replaces this limit.
 constexpr int64_t MAX_RETAINED_RAFT_LOG_ENTRIES = 150000;
 
 void ReplicationState::do_snapshot(const std::string& nodes) {

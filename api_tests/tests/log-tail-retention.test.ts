@@ -21,12 +21,29 @@ describe(`${Phases.NO_PHASE} log tail retention`, () => {
     try {
       manager.cleanDataDirs();
       await manager.startMultiNode(nodes);
-      const states = await Promise.all(nodes.map(node => status(node.port)));
-      const leader = nodes[states.findIndex(state => state.state === "LEADER")]!;
-      const stoppedFollower = nodes[2]!;
-      const retainingFollower = nodes.find(node => node !== leader && node !== stoppedFollower)!;
-      expect(leader).not.toBe(stoppedFollower);
-      expect(retainingFollower).toBeDefined();
+      // Wait out the harness vote: observe one leader and two followers across two election periods.
+      const settleDeadline = Date.now() + 20000;
+      let stableLeaderSince = 0;
+      let stableLeaderIndex = -1;
+      while (true) {
+        const states = await Promise.all(nodes.map(node => status(node.port)));
+        const leaderIndex = states.findIndex(state => state.state === "LEADER");
+        if (leaderIndex >= 0 && states.every((state, index) => state.state === (index === leaderIndex ? "LEADER" : "FOLLOWER"))) {
+          if (stableLeaderIndex !== leaderIndex) {
+            stableLeaderIndex = leaderIndex;
+            stableLeaderSince = Date.now();
+          }
+          if (Date.now() - stableLeaderSince >= 10000) break;
+        } else {
+          stableLeaderIndex = -1;
+        }
+        if (Date.now() > settleDeadline) throw new Error(`Cluster did not settle after the harness vote: ${JSON.stringify(states)}`);
+        await Bun.sleep(100);
+      }
+      const leader = nodes[stableLeaderIndex]!;
+      const followers = nodes.filter(node => node !== leader);
+      const retainingFollower = followers[0]!;
+      const stoppedFollower = followers[1]!;
       expect((await request(leader.port, "/collections", {
         method: "POST", body: JSON.stringify({ name: collection, fields: [{ name: "title", type: "string" }] }),
       })).status).toBe(201);
@@ -47,6 +64,7 @@ describe(`${Phases.NO_PHASE} log tail retention`, () => {
       }
       const instance = manager.processes.get(stoppedFollower.name)!;
       const restartArgs = readFileSync(`/proc/${instance.process.pid}/cmdline`, "utf8").split("\0").filter(Boolean);
+      expect((await status(leader.port)).state).toBe("LEADER");
       await manager.stopServer(stoppedFollower.name);
       const followerLogStart = log(stoppedFollower).length;
       const retainingLogStart = log(retainingFollower).length;
@@ -67,7 +85,8 @@ describe(`${Phases.NO_PHASE} log tail retention`, () => {
         try {
           const follower = await status(stoppedFollower.port);
           const promoted = await status(retainingFollower.port);
-          if ((await request(stoppedFollower.port, "/health")).ok && promoted.state === "LEADER" &&
+          if ((await request(stoppedFollower.port, "/health")).ok &&
+              (await request(retainingFollower.port, "/health")).ok && promoted.state === "LEADER" &&
               follower.known_applied_index === promoted.committed_index && follower.queued_writes === 0) break;
         } catch {}
         if (Date.now() > catchupDeadline) throw new Error("Peer did not become healthy and catch up within 60 s");
