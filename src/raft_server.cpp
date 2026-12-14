@@ -1178,64 +1178,64 @@ nlohmann::json ReplicationState::get_status() {
     return status;
 }
 
+// Prevent unbounded log growth behind a dead peer; owner: Paris Typesense track; delete when a bounded retention policy replaces this limit.
+constexpr int64_t MAX_RETAINED_RAFT_LOG_ENTRIES = 150000;
+
 void ReplicationState::do_snapshot(const std::string& nodes) {
     auto current_ts = std::time(nullptr);
     if(current_ts - last_snapshot_ts < snapshot_interval_s) {
-        //LOG(INFO) << "Skipping snapshot: not enough time has elapsed.";
         return;
     }
 
     LOG(INFO) << "Snapshot timer is active, current_ts: " << current_ts << ", last_snapshot_ts: " << last_snapshot_ts;
 
-    if(is_leader()) {
-        // run the snapshot only if there are no other recovering followers
-        std::vector<braft::PeerId> peers;
-        braft::Configuration peer_config;
-        peer_config.parse_from(nodes);
-        peer_config.list_peers(&peers);
+    // Every member must preserve catch-up history: a follower can become the next leader.
+    std::vector<braft::PeerId> peers;
+    braft::Configuration peer_config;
+    peer_config.parse_from(nodes);
+    peer_config.list_peers(&peers);
 
-        std::shared_lock lock(node_mutex);
-        std::string my_addr = node->node_id().peer_id.to_string();
-        lock.unlock();
+    std::shared_lock lock(node_mutex);
+    std::string my_addr = node->node_id().peer_id.to_string();
+    braft::NodeStatus member_status;
+    node->get_status(&member_status);
+    lock.unlock();
+    const int64_t retained_log_entries = member_status.last_index - member_status.first_index;
+    bool all_peers_healthy = true;
 
-        //LOG(INFO) << "my_addr: " << my_addr;
-        bool all_peers_healthy = true;
-
-        // iterate peers and check health status
-        for(const auto& peer: peers) {
-            const std::string& peer_addr = peer.to_string();
-            //LOG(INFO) << "do_snapshot, peer_addr: " << peer_addr;
-
-            if(my_addr == peer_addr) {
-                // skip self
-                //LOG(INFO) << "do_snapshot: skipping self, peer_addr: " << peer_addr;
-                continue;
-            }
-
-            const std::string protocol = api_uses_ssl ? "https" : "http";
-            std::string url = get_node_url_path(peer, "/health", protocol);
-            std::string api_res;
-            std::map<std::string, std::string> res_headers;
-            long status_code = HttpClient::get_response(url, api_res, res_headers, {}, 5*1000, true);
-            bool peer_healthy = (status_code == 200);
-
-            //LOG(INFO) << "do_snapshot, status_code: " << status_code;
-
-            if(!peer_healthy) {
-                LOG(WARNING) << "Peer " << peer_addr << " reported unhealthy during snapshot pre-check.";
-            }
-
-            all_peers_healthy = all_peers_healthy && peer_healthy;
+    for(const auto& peer: peers) {
+        const std::string& peer_addr = peer.to_string();
+        if(my_addr == peer_addr) {
+            continue;
         }
 
-        if(!all_peers_healthy) {
-            LOG(WARNING) << "Unable to trigger snapshot as one or more of the peers reported unhealthy.";
-            return ;
+        const std::string protocol = api_uses_ssl ? "https" : "http";
+        std::string url = get_node_url_path(peer, "/health", protocol);
+        std::string api_res;
+        std::map<std::string, std::string> res_headers;
+        long status_code = HttpClient::get_response(url, api_res, res_headers, {}, 5*1000, true);
+        bool peer_healthy = (status_code == 200);
+
+        if(!peer_healthy) {
+            LOG(WARNING) << "Peer " << peer_addr << " reported unhealthy during snapshot pre-check.";
+            if(retained_log_entries >= MAX_RETAINED_RAFT_LOG_ENTRIES) {
+                LOG(WARNING) << "Taking the timed snapshot although peer " << peer_addr << " is not healthy: "
+                    << "this member has kept " << retained_log_entries << " Raft log entries (limit "
+                    << MAX_RETAINED_RAFT_LOG_ENTRIES << "). If that peer comes back it gets a full copy of the data, "
+                    << "not a log catch-up; the kept log is freed at the next timed snapshot, about 10 minutes from now.";
+            }
         }
+        all_peers_healthy = all_peers_healthy && peer_healthy;
+    }
+
+    if(!all_peers_healthy && retained_log_entries < MAX_RETAINED_RAFT_LOG_ENTRIES) {
+        LOG(WARNING) << "Unable to trigger snapshot as one or more of the peers reported unhealthy; kept "
+            << retained_log_entries << " of " << MAX_RETAINED_RAFT_LOG_ENTRIES << " entries.";
+        return;
     }
 
     TimedSnapshotClosure* snapshot_closure = new TimedSnapshotClosure(this);
-    std::shared_lock lock(node_mutex);
+    lock.lock();
     node->snapshot(snapshot_closure);
     last_snapshot_ts = current_ts;
 }
