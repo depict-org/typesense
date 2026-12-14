@@ -10,6 +10,34 @@
 #include <mutex>
 #include <fstream>
 #include "tdigest.h"
+#include <array>
+#include <atomic>
+
+struct latency_histogram_t {
+    static constexpr std::array<uint64_t, 14> bounds_ms = {
+        1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000
+    };
+    std::array<std::atomic<uint64_t>, bounds_ms.size() + 1> buckets{};
+    std::atomic<uint64_t> sum_us{0};
+
+    void observe(uint64_t us) {
+        size_t bucket = 0;
+        while(bucket < bounds_ms.size() && us > bounds_ms[bucket] * 1000) ++bucket;
+        buckets[bucket].fetch_add(1, std::memory_order_relaxed);
+        sum_us.fetch_add(us, std::memory_order_relaxed);
+    }
+
+    void add_to(nlohmann::json& result, const std::string& name) const {
+        uint64_t cumulative = 0;
+        for(size_t bucket = 0; bucket < buckets.size(); ++bucket) {
+            cumulative += buckets[bucket].load(std::memory_order_relaxed);
+            const auto bound = bucket < bounds_ms.size() ? std::to_string(bounds_ms[bucket]) : "+Inf";
+            result[name + "_bucket{le=\"" + bound + "\"}"] = cumulative;
+        }
+        result[name + "_count"] = cumulative;
+        result[name + "_sum"] = double(sum_us.load(std::memory_order_relaxed)) / 1000;
+    }
+};
 
 class AppMetrics {
 private:
@@ -48,6 +76,10 @@ private:
     }
 
 public:
+    latency_histogram_t import_batch_total;
+    latency_histogram_t import_batch_lock_wait;
+    latency_histogram_t import_batch_queue_wait;
+
     static inline const std::string SEARCH_LABEL = "search";
     static inline const std::string DOC_WRITE_LABEL = "write";
     static inline const std::string IMPORT_LABEL = "import";

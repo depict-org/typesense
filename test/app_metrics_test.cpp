@@ -83,3 +83,22 @@ TEST_F(AppMetricsTest, EstimateQuantileDuration) {
     ASSERT_EQ(computeNthPercentile(95), 950);
     ASSERT_EQ(computeNthPercentile(99), 990);
 }
+
+TEST(AppMetricsHistogramTest, CumulativeBucketsAndMicrosecondSum) {
+    latency_histogram_t histogram;
+    histogram.observe(0);
+    histogram.observe(1000000);
+    histogram.observe(1000001);
+    histogram.observe(70000000);
+
+    nlohmann::json result;
+    histogram.add_to(result, "import_batch_total_ms");
+
+    EXPECT_EQ(result["import_batch_total_ms_bucket{le=\"1\"}"], 1);
+    EXPECT_EQ(result["import_batch_total_ms_bucket{le=\"1000\"}"], 2);
+    EXPECT_EQ(result["import_batch_total_ms_bucket{le=\"2500\"}"], 3);
+    EXPECT_EQ(result["import_batch_total_ms_bucket{le=\"60000\"}"], 3);
+    EXPECT_EQ(result["import_batch_total_ms_bucket{le=\"+Inf\"}"], 4);
+    EXPECT_EQ(result["import_batch_total_ms_count"], 4);
+    EXPECT_DOUBLE_EQ(result["import_batch_total_ms_sum"].get<double>(), 72000.001);
+}

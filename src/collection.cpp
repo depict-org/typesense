@@ -724,7 +724,12 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
             }
 
             if(import_timing) {
-                const auto batch_ms = (request_time_us() - batch_start_us + import_timing->queue_wait_us) / 1000;
+                const auto batch_us = request_time_us() - batch_start_us + import_timing->queue_wait_us;
+                const auto batch_ms = batch_us / 1000;
+                auto& metrics = AppMetrics::get_instance();
+                metrics.import_batch_total.observe(batch_us);
+                metrics.import_batch_lock_wait.observe(import_timing->lock_wait_us);
+                if(import_timing->queue_wait_us > 0) metrics.import_batch_queue_wait.observe(import_timing->queue_wait_us);
                 const auto slow_request_ms = Config::get_instance().get_log_slow_requests_time_ms();
                 if(slow_request_ms >= 0 && batch_ms >= uint64_t(slow_request_ms)) {
                     LOG(INFO) << "event=slow_request, operation=import_batch, time=" << batch_ms << " ms"
