@@ -5243,7 +5243,7 @@ Option<bool> Index::fuzzy_search_fields(const std::vector<search_field_t>& the_f
             token_done:
 
             if(typo_tokens_threshold <= 1 && query_tokens.size() == 1 && dropped_tokens.empty() && costs[token_index] == 0 &&
-               std::find(leaf_tokens.begin(), leaf_tokens.end(), token) == leaf_tokens.end()) {
+               !is_synonym_query && std::find(leaf_tokens.begin(), leaf_tokens.end(), token) == leaf_tokens.end()) {
                 const auto* token_key = (const unsigned char*) token.c_str();
                 for(size_t field_id = 0; field_id < num_search_fields; field_id++) {
                     const search_field_t& query_field = the_fields[field_id];

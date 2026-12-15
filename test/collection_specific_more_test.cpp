@@ -338,13 +338,13 @@ TEST_F(CollectionSpecificMoreTest, TypedTokenInExactOnlyFieldIsSearchedPastPrefi
         EXPECT_EQ(before["hits"], prefix_hits);
 
         if(token == "M") {
-            for(size_t typo_threshold : {0, 1, 5}) {
-                auto threshold_control = search("control", token, true, 1, typo_threshold);
+            for(size_t typo_threshold : {0, 2}) {
                 auto threshold_result = search("exact", token, true, 1, typo_threshold);
                 if(typo_threshold <= 1) {
                     EXPECT_EQ(after["found"], threshold_result["found"]);
                     EXPECT_EQ(after["hits"], threshold_result["hits"]);
                 } else {
+                    auto threshold_control = search("control", token, true, 1, typo_threshold);
                     EXPECT_EQ(threshold_control["found"], threshold_result["found"]);
                     EXPECT_EQ(threshold_control["hits"], threshold_result["hits"]);
                     EXPECT_TRUE(find_doc_by_id(threshold_result, "freddy").is_null());
@@ -362,6 +362,16 @@ TEST_F(CollectionSpecificMoreTest, TypedTokenInExactOnlyFieldIsSearchedPastPrefi
             auto dropped_after = search("exact", "zzzz m");
             EXPECT_EQ(dropped_before["found"], dropped_after["found"]);
             EXPECT_EQ(dropped_before["hits"], dropped_after["hits"]);
+            auto& synonym_manager = SynonymIndexManager::get_instance();
+            ASSERT_TRUE(synonym_manager.add_synonym_index("size_token").ok());
+            ASSERT_TRUE(synonym_manager.upsert_synonym_item("size_token",
+                R"({"id":"size_m","root":"size m","synonyms":["m"]})"_json).ok());
+            ASSERT_TRUE(control->set_synonym_sets({"size_token"}).ok());
+            ASSERT_TRUE(exact->set_synonym_sets({"size_token"}).ok());
+            auto synonym_before = search("control", "size m");
+            auto synonym_after = search("exact", "size m");
+            EXPECT_EQ(synonym_before["found"], synonym_after["found"]);
+            EXPECT_EQ(synonym_before["hits"], synonym_after["hits"]);
         }
 
         // (d) Prose cannot admit the token with prefix on, or prefix off and one typo.
