@@ -288,7 +288,7 @@ TEST_F(CollectionSpecificMoreTest, TypedTokenInExactOnlyFieldIsSearchedPastPrefi
             {"query_by", "size_name,title,description"}, {"query_by_weights", "7,14,10"},
             {"prefix", description_prefix ? "false,true,true" : "false,true,false"},
             {"num_typos", "0,1," + std::to_string(description_typos)}, {"text_match_type", "max_weight"},
-            {"per_page", "100"}, {"drop_tokens_threshold", "0"}
+            {"per_page", "100"}
         };
         nlohmann::json embedded_params;
         std::string response;
@@ -343,6 +343,10 @@ TEST_F(CollectionSpecificMoreTest, TypedTokenInExactOnlyFieldIsSearchedPastPrefi
             auto multi_after = search("exact", "jacket m");
             EXPECT_EQ(multi_before["found"], multi_after["found"]);
             EXPECT_EQ(multi_before["hits"], multi_after["hits"]);
+            auto dropped_before = search("control", "zzzz m");
+            auto dropped_after = search("exact", "zzzz m");
+            EXPECT_EQ(dropped_before["found"], dropped_after["found"]);
+            EXPECT_EQ(dropped_before["hits"], dropped_after["hits"]);
         }
 
         // (d) Prose cannot admit the token with prefix on, or prefix off and one typo.
