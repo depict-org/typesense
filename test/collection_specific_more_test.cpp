@@ -275,6 +275,90 @@ TEST_F(CollectionSpecificMoreTest, PrefixExpansionOnMultiField) {
     ASSERT_EQ("6", results["hits"][4]["document"]["id"].get<std::string>());
 }
 
+TEST_F(CollectionSpecificMoreTest, TypedTokenInExactOnlyFieldIsSearchedPastPrefixCap) {
+    std::vector<field> fields = {field("title", field_types::STRING, false),
+                               field("description", field_types::STRING, false),
+                               field("size_name", field_types::STRING, false)};
+
+    auto search = [&](const std::string& collection, const std::string& query,
+                      bool description_prefix = true, uint32_t description_typos = 1) {
+        // Query order differs from weight order, so per-field flags must follow their fields.
+        std::map<std::string, std::string> params = {
+            {"collection", collection}, {"q", query},
+            {"query_by", "size_name,title,description"}, {"query_by_weights", "7,14,10"},
+            {"prefix", description_prefix ? "false,true,true" : "false,true,false"},
+            {"num_typos", "0,1," + std::to_string(description_typos)}, {"text_match_type", "max_weight"},
+            {"per_page", "100"}, {"drop_tokens_threshold", "0"}
+        };
+        nlohmann::json embedded_params;
+        std::string response;
+        const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        auto result = collectionManager.do_search(params, embedded_params, response, now);
+        EXPECT_TRUE(result.ok()) << result.error();
+        return nlohmann::json::parse(response);
+    };
+
+    for(const std::string token : {"M", "S", "XXL", "3XL", "ONE"}) {
+        SCOPED_TRACE(token);
+        auto control = collectionManager.create_collection("control", 1, fields).get();
+        auto exact = collectionManager.create_collection("exact", 1, fields).get();
+        auto prose = collectionManager.create_collection("prose", 1, fields).get();
+        for(size_t i = 0; i < 126; i++) {
+            nlohmann::json doc = {{"id", std::to_string(i)},
+                                  {"title", "Jacket " + token + "word" + std::to_string(i)},
+                                  {"description", token + "description" + std::to_string(i)},
+                                  {"size_name", "L"}};
+            ASSERT_TRUE(control->add(doc.dump()).ok());
+            ASSERT_TRUE(exact->add(doc.dump()).ok());
+            ASSERT_TRUE(prose->add(doc.dump()).ok());
+        }
+        nlohmann::json freddy = {{"id", "freddy"}, {"title", "Jacket Freddy 50094"},
+                                {"description", "Plain jacket"}, {"size_name", token}};
+        ASSERT_TRUE(exact->add(freddy.dump()).ok());
+        freddy["size_name"] = "L";
+        freddy["description"] = token;
+        ASSERT_TRUE(prose->add(freddy.dump()).ok());
+
+        auto before = search("control", token);
+        auto after = search("exact", token);
+        // (a) The exact size token survives the saturated prefix candidate cap.
+        EXPECT_FALSE(find_doc_by_id(after, "freddy").is_null());
+        EXPECT_EQ(11, after["found"]);
+
+        // (b) All ten original prefix hits retain their relative order.
+        ASSERT_EQ(10, before["found"]);
+        ASSERT_EQ(10, before["hits"].size());
+        auto prefix_hits = nlohmann::json::array();
+        for(const auto& hit : after["hits"]) {
+            if(hit["document"]["id"] != "freddy") {
+                prefix_hits.push_back(hit);
+            }
+        }
+        EXPECT_EQ(before["hits"], prefix_hits);
+
+        // (c) The existing two-token expansion is unchanged.
+        if(token == "M") {
+            auto multi_before = search("control", "jacket m");
+            auto multi_after = search("exact", "jacket m");
+            EXPECT_EQ(multi_before["found"], multi_after["found"]);
+            EXPECT_EQ(multi_before["hits"], multi_after["hits"]);
+        }
+
+        // (d) Prose cannot admit the token with prefix on, or prefix off and one typo.
+        for(bool description_prefix : {true, false}) {
+            const uint32_t description_typos = description_prefix ? 0 : 1;
+            auto prose_control = search("control", token, description_prefix, description_typos);
+            auto prose_result = search("prose", token, description_prefix, description_typos);
+            EXPECT_EQ(10, prose_result["found"]);
+            EXPECT_EQ(prose_control["hits"], prose_result["hits"]);
+        }
+        collectionManager.drop_collection("control");
+        collectionManager.drop_collection("exact");
+        collectionManager.drop_collection("prose");
+    }
+}
+
 TEST_F(CollectionSpecificMoreTest, ArrayElementMatchShouldBeMoreImportantThanTotalMatch) {
     std::vector<field> fields = {field("title", field_types::STRING, false),
                                  field("author", field_types::STRING, false),

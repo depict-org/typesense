@@ -5085,6 +5085,7 @@ Option<bool> Index::fuzzy_search_fields(const std::vector<search_field_t>& the_f
         }
 
         unique_tokens.clear();
+        bool typed_token_admitted = false;
         token_candidates_vec.clear();
         size_t token_index = 0;
         size_t num_keyword_matches = 0;
@@ -5241,6 +5242,22 @@ Option<bool> Index::fuzzy_search_fields(const std::vector<search_field_t>& the_f
 
             token_done:
 
+            if(query_tokens.size() == 1 && costs[token_index] == 0 &&
+               std::find(leaf_tokens.begin(), leaf_tokens.end(), token) == leaf_tokens.end()) {
+                const auto* token_key = (const unsigned char*) token.c_str();
+                for(size_t field_id = 0; field_id < num_search_fields; field_id++) {
+                    const search_field_t& query_field = the_fields[field_id];
+                    if(query_field.prefix || query_field.num_typos != 0) {
+                        continue;
+                    }
+                    if(art_search(search_index.at(query_field.str_name), token_key, token.size() + 1) != nullptr) {
+                        leaf_tokens.insert(leaf_tokens.begin(), token);
+                        typed_token_admitted = true;
+                        break;
+                    }
+                }
+            }
+
             if(!leaf_tokens.empty()) {
                 //log_leaves(costs[token_index], token, leaves);
                 token_candidates_vec.push_back(tok_candidates{query_tokens[token_index], costs[token_index],
@@ -5279,7 +5296,8 @@ Option<bool> Index::fuzzy_search_fields(const std::vector<search_field_t>& the_f
                                                                   typo_tokens_threshold, group_limit, group_by_fields,
                                                                   group_missing_values, query_tokens,
                                                                   num_typos, prefixes, prioritize_exact_match, prioritize_token_position,
-                                                                  prioritize_num_matching_fields, exhaustive_search, max_candidates,
+                                                                  prioritize_num_matching_fields, exhaustive_search,
+                                                                  typed_token_admitted ? max_candidates + 1 : max_candidates,
                                                                   syn_orig_num_tokens, orig_num_tokens, is_synonym_query, demote_synonym_match, sort_order, field_values, geopoint_indices,
                                                                   query_hashes, id_buff, is_group_by_first_pass,
                                                                   group_by_missing_value_ids);
