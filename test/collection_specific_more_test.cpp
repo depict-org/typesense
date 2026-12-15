@@ -357,6 +357,13 @@ TEST_F(CollectionSpecificMoreTest, TypedTokenInExactOnlyFieldIsSearchedPastPrefi
             EXPECT_EQ(10, prose_result["found"]);
             EXPECT_EQ(prose_control["hits"], prose_result["hits"]);
         }
+        if(token == "M") {
+            freddy["id"] = "prose_only";
+            ASSERT_TRUE(exact->add(freddy.dump()).ok());
+            auto restricted = search("exact", "m");
+            EXPECT_FALSE(find_doc_by_id(restricted, "freddy").is_null());
+            EXPECT_TRUE(find_doc_by_id(restricted, "prose_only").is_null());
+        }
         collectionManager.drop_collection("control");
         collectionManager.drop_collection("exact");
         collectionManager.drop_collection("prose");

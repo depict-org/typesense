@@ -5261,7 +5261,7 @@ Option<bool> Index::fuzzy_search_fields(const std::vector<search_field_t>& the_f
             if(!leaf_tokens.empty()) {
                 //log_leaves(costs[token_index], token, leaves);
                 token_candidates_vec.push_back(tok_candidates{query_tokens[token_index], costs[token_index],
-                                                              query_tokens[token_index].is_prefix_searched, leaf_tokens});
+                                                              query_tokens[token_index].is_prefix_searched, leaf_tokens, typed_token_admitted});
             } else {
                 // No result at `cost = costs[token_index]`. Remove `cost` for token and re-do combinations
                 auto it = std::find(token_to_costs[token_index].begin(), token_to_costs[token_index].end(), costs[token_index]);
@@ -5756,6 +5756,10 @@ void Index::get_field_token_its(const size_t num_search_fields, std::vector<art_
             const std::string& field_name = the_fields[i].name;
             const uint32_t field_num_typos = the_fields[i].num_typos;
             const bool field_prefix = the_fields[i].prefix;
+
+            if(query_tokens[ti].exact_only && (field_prefix || field_num_typos != 0)) {
+                continue;
+            }
 
             if(token_num_typos > field_num_typos) {
                 // since the token can come from any field, we still have to respect per-field num_typos
@@ -7519,8 +7523,12 @@ inline uint32_t Index::next_suggestion2(const std::vector<tok_candidates>& token
         total_cost += actual_cost;
 
         query_suggestion[i] = token_t(i, candidate, is_prefix_searched, token_size, typo_cost);
+        query_suggestion[i].exact_only = token_candidates_vec[i].exact_only && q.rem == 0;
 
         uint64_t this_hash = StringUtils::hash_wy(query_suggestion[i].value.c_str(), query_suggestion[i].value.size());
+        if(query_suggestion[i].exact_only) {
+            this_hash = StringUtils::hash_combine(this_hash, 1);
+        }
         qhash = StringUtils::hash_combine(qhash, this_hash);
 
         /*LOG(INFO) << "suggestion key: " << actual_query_suggestion[i]->key << ", token: "
