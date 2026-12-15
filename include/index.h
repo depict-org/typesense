@@ -55,6 +55,7 @@ struct token_t {
     bool is_prefix_searched;
     uint32_t root_len;        // if prefix searched, length of the root token
     uint32_t num_typos;
+    bool exact_only = false;
 
     token_t() {};
 
@@ -78,6 +79,7 @@ struct tok_candidates {
     size_t cost;
     bool prefix_search;
     std::vector<std::string> candidates;
+    bool exact_only = false;
 };
 
 struct query_tokens_t {
