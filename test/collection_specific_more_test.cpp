@@ -281,14 +281,14 @@ TEST_F(CollectionSpecificMoreTest, TypedTokenInExactOnlyFieldIsSearchedPastPrefi
                                field("size_name", field_types::STRING, false)};
 
     auto search = [&](const std::string& collection, const std::string& query,
-                      bool description_prefix = true, uint32_t description_typos = 1) {
+                      bool description_prefix = true, uint32_t description_typos = 1, size_t typo_threshold = 1) {
         // Query order differs from weight order, so per-field flags must follow their fields.
         std::map<std::string, std::string> params = {
             {"collection", collection}, {"q", query},
             {"query_by", "size_name,title,description"}, {"query_by_weights", "7,14,10"},
             {"prefix", description_prefix ? "false,true,true" : "false,true,false"},
             {"num_typos", "0,1," + std::to_string(description_typos)}, {"text_match_type", "max_weight"},
-            {"per_page", "100"}
+            {"per_page", "100"}, {"typo_tokens_threshold", std::to_string(typo_threshold)}
         };
         nlohmann::json embedded_params;
         std::string response;
@@ -336,6 +336,21 @@ TEST_F(CollectionSpecificMoreTest, TypedTokenInExactOnlyFieldIsSearchedPastPrefi
             }
         }
         EXPECT_EQ(before["hits"], prefix_hits);
+
+        if(token == "M") {
+            for(size_t typo_threshold : {0, 1, 5}) {
+                auto threshold_control = search("control", token, true, 1, typo_threshold);
+                auto threshold_result = search("exact", token, true, 1, typo_threshold);
+                if(typo_threshold <= 1) {
+                    EXPECT_EQ(after["found"], threshold_result["found"]);
+                    EXPECT_EQ(after["hits"], threshold_result["hits"]);
+                } else {
+                    EXPECT_EQ(threshold_control["found"], threshold_result["found"]);
+                    EXPECT_EQ(threshold_control["hits"], threshold_result["hits"]);
+                    EXPECT_TRUE(find_doc_by_id(threshold_result, "freddy").is_null());
+                }
+            }
+        }
 
         // (c) The existing two-token expansion is unchanged.
         if(token == "M") {
