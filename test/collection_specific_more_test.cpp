@@ -364,6 +364,7 @@ TEST_F(CollectionSpecificMoreTest, TypedTokenInExactOnlyFieldIsSearchedPastPrefi
             EXPECT_FALSE(find_doc_by_id(restricted, "freddy").is_null());
             EXPECT_TRUE(find_doc_by_id(restricted, "prose_only").is_null());
             restricted = search("exact", "m", false, 1);
+            EXPECT_FALSE(find_doc_by_id(restricted, "freddy").is_null());
             EXPECT_TRUE(find_doc_by_id(restricted, "prose_only").is_null());
         }
         collectionManager.drop_collection("control");
