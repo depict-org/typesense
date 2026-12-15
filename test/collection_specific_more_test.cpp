@@ -3674,6 +3674,41 @@ TEST_F(CollectionSpecificMoreTest, StemmingDictionary) {
     ASSERT_EQ(0, results["hits"].size());
 }
 
+TEST_F(CollectionSpecificMoreTest, StemmingDictionaryStaysWithItsField) {
+    ASSERT_TRUE(stemmerManager.upsert_stemming_dictionary("fi2239_b",
+        {R"({"word":"zzflects","root":"zzrootb"})"}).ok());
+    ASSERT_TRUE(stemmerManager.upsert_stemming_dictionary("fi2239_a",
+        {R"({"word":"zzflects","root":"zzroota"})"}).ok());
+
+    std::vector<Collection*> collections;
+    // Reproduce dictionary B, dictionary A, then Snowball in the same explicit locale.
+    for(const auto& setting : std::vector<std::pair<std::string, std::string>>{
+            {"fi2239_b", "fi2239_b"}, {"fi2239_a", "fi2239_a"}, {"fi2239_snowball", ""}}) {
+        nlohmann::json title = {{"name", "title"}, {"type", "string"}, {"locale", "sv"}, {"stem", true}};
+        if(!setting.second.empty()) {
+            title["stem_dictionary"] = setting.second;
+        }
+        nlohmann::json schema = {{"name", setting.first}, {"fields", nlohmann::json::array({title})}};
+        auto created = collectionManager.create_collection(schema);
+        ASSERT_TRUE(created.ok()) << created.error();
+        auto coll = created.get();
+        ASSERT_TRUE(coll->add(R"({"id":"mapped","title":"zzflects"})").ok());
+        collections.push_back(coll);
+    }
+
+    auto search = [](Collection* coll, const std::string& query) {
+        return coll->search(query, {"title"}, "", {}, {}, {0}, 10, 1, FREQUENCY, {false}, 0).get();
+    };
+    auto a = search(collections[1], "zzroota");
+    EXPECT_EQ(1, a["found"]);
+    EXPECT_FALSE(find_doc_by_id(a, "mapped").is_null());
+    auto snowball = search(collections[2], "zzrootb");
+    EXPECT_EQ(0, snowball["found"]);
+    auto b = search(collections[0], "zzrootb");
+    EXPECT_EQ(1, b["found"]);
+    EXPECT_FALSE(find_doc_by_id(b, "mapped").is_null());
+}
+
 TEST_F(CollectionSpecificMoreTest, StemmingDictionaryBasics) {
     stemmerManager.delete_all_stemming_dictionaries();
 
