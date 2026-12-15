@@ -1,6 +1,5 @@
 #pragma once
 
-#include <unordered_map>
 #include <string> 
 #include <vector>
 #include <memory>
@@ -27,7 +26,6 @@ class Stemmer {
 
 class StemmerManager {
     private:
-        std::unordered_map<std::string, std::shared_ptr<Stemmer>> stemmers;
         StemmerManager() {}
         std::mutex mutex;
         spp::sparse_hash_map<std::string, spp::sparse_hash_map<std::string, std::string>> stem_dictionaries;
@@ -58,10 +56,6 @@ class StemmerManager {
         void dispose();
 
         std::shared_ptr<Stemmer> get_stemmer(const std::string& language, const std::string& dictionary_name="");
-
-        void delete_stemmer(const std::string& language);
-
-        void delete_all_stemmers();
 
         const bool validate_language(const std::string& language);
 
