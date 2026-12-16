@@ -1148,6 +1148,7 @@ bool parse_multi_eval(const std::string& sort_by_str, uint32_t& index, std::vect
 
     std::vector<std::string> eval_expressions;
     std::vector<std::int64_t> scores;
+    std::vector<std::string> score_fields;
     while (true) {
         if (index >= sort_by_str.size()) {
             return false;
@@ -1189,13 +1190,31 @@ bool parse_multi_eval(const std::string& sort_by_str, uint32_t& index, std::vect
         while (++index < sort_by_str.size() && !(sort_by_str[index] == ',' || sort_by_str[index] == ']')) {
             score += sort_by_str[index];
         }
+        std::string score_field;
+        const auto separator = score.find('*');
+        if (separator != std::string::npos) {
+            score_field = score.substr(separator + 1);
+            StringUtils::trim(score_field);
+            if (score_field.empty() || score_field.find('*') != std::string::npos) {
+                return false;
+            }
+            score.resize(separator);
+        }
         StringUtils::trim(score);
         if (!StringUtils::is_int64_t(score)) {
             return false;
         }
 
+        if (!score_field.empty() || !score_fields.empty()) {
+            score_fields.resize(scores.size());
+            score_fields.emplace_back(std::move(score_field));
+        }
+        try {
+            scores.emplace_back(std::stoll(score));
+        } catch (const std::out_of_range&) {
+            return false;
+        }
         eval_expressions.emplace_back(eval_expr);
-        scores.emplace_back(std::stoll(score));
     }
 
     // `index` is at the closing `]`, so everything up to the closing `)` of `_eval(` is the optional
@@ -1208,6 +1227,9 @@ bool parse_multi_eval(const std::string& sort_by_str, uint32_t& index, std::vect
 
     sort_by::eval_mode_t eval_mode = sort_by::eval_mode_t::first_match;
     if (!parse_multi_eval_params(sort_by_str.substr(index + 1, close_paren_pos - index - 1), eval_mode)) {
+        return false;
+    }
+    if (!score_fields.empty() && eval_mode != sort_by::sum_matches) {
         return false;
     }
     index = close_paren_pos;
@@ -1225,6 +1247,7 @@ bool parse_multi_eval(const std::string& sort_by_str, uint32_t& index, std::vect
     StringUtils::toupper(order_str);
 
     sort_fields.emplace_back(eval_expressions, scores, order_str, eval_mode);
+    sort_fields.back().eval.score_fields = std::move(score_fields);
     return true;
 }
 

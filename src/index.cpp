@@ -5806,16 +5806,34 @@ void Index::get_field_token_its(const size_t num_search_fields, std::vector<art_
     }
 }
 
-/// Clamps an exact `_eval(..., mode: sum)` total to the range supported by sort scores.
-static inline int64_t clamp_eval_sum(const __int128 sum) {
-    if (sum > static_cast<__int128>(INT64_MAX)) {
-        return INT64_MAX;
-    }
-    if (sum < static_cast<__int128>(INT64_MIN)) {
-        return INT64_MIN;
+struct eval_sum_t {
+    __int128 sum = 0;
+    int64_t wraps = 0;
+
+    void add(__int128 term) {
+        // Keep the signed wraps so large terms can cancel before the final clamp.
+        if (__builtin_add_overflow(sum, term, &sum)) {
+            wraps += term < 0 ? -1 : 1;
+        }
     }
 
-    return static_cast<int64_t>(sum);
+    int64_t score() const {
+        if (wraps != 0) {
+            return wraps > 0 ? INT64_MAX : INT64_MIN;
+        }
+        return static_cast<int64_t>(std::clamp<__int128>(sum, INT64_MIN, INT64_MAX));
+    }
+};
+
+static inline __int128 eval_term_score(const sort_by::eval_t& eval, size_t term_index, uint32_t seq_id) {
+    const auto weight = static_cast<__int128>(eval.scores[term_index]);
+    if (eval.score_maps.empty() || eval.score_maps[term_index] == nullptr) {
+        return weight;
+    }
+
+    const auto& score_map = *eval.score_maps[term_index];
+    const auto value = score_map.find(seq_id);
+    return value == score_map.end() ? 0 : weight * value->second;
 }
 
 /// Reverses the ordering of an eval score across the full int64 range without negating INT64_MIN.
@@ -5949,7 +5967,7 @@ Option<bool> Index::compute_sort_scores(const std::vector<sort_by>& sort_fields,
                         int64_t selected_score = is_asc ? INT64_MAX : INT64_MIN;
 
                         for (const auto& ref_seq_id: ref_seq_ids) {
-                            __int128 ref_score = 0;
+                            eval_sum_t ref_score;
                             for (eval_index = 0; eval_index < count; eval_index++) {
                                 auto const& eval_ids = eval.eval_ids_vec[eval_index];
                                 auto const& eval_ids_count = eval.eval_ids_count_vec[eval_index];
@@ -5965,11 +5983,11 @@ Option<bool> Index::compute_sort_scores(const std::vector<sort_by>& sort_fields,
                                                                 ref_seq_id) - eval_ids;
                                 if (filter_index < eval_ids_count && eval_ids[filter_index] == ref_seq_id) {
                                     filter_index++;
-                                    ref_score += static_cast<__int128>(eval.scores[eval_index]);
+                                    ref_score.add(eval_term_score(eval, eval_index, ref_seq_id));
                                 }
                             }
 
-                            const auto clamped_ref_score = clamp_eval_sum(ref_score);
+                            const auto clamped_ref_score = ref_score.score();
                             selected_score = is_asc ? std::min(selected_score, clamped_ref_score) :
                                                       std::max(selected_score, clamped_ref_score);
                         }
@@ -6018,7 +6036,7 @@ Option<bool> Index::compute_sort_scores(const std::vector<sort_by>& sort_fields,
                 }
             } else {
                 auto& eval_indexes = filter_indexes.get(i, count);
-                __int128 sum_score = 0;
+                eval_sum_t sum_score;
 
                 for (; eval_index < count; eval_index++) {
                     auto const& eval_ids = eval.eval_ids_vec[eval_index];
@@ -6040,12 +6058,12 @@ Option<bool> Index::compute_sort_scores(const std::vector<sort_by>& sort_fields,
                         if (!is_sum_mode) {
                             break;
                         }
-                        sum_score += static_cast<__int128>(eval.scores[eval_index]);
+                        sum_score.add(eval_term_score(eval, eval_index, seq_id));
                     }
                 }
 
                 if (is_sum_mode) {
-                    scores[i] = clamp_eval_sum(sum_score);
+                    scores[i] = sum_score.score();
                 } else {
                     scores[i] = found ? eval.scores[eval_index] : 0;
                 }
@@ -7136,6 +7154,20 @@ Option<bool> Index::populate_sort_mapping(int* sort_order, std::vector<size_t>& 
             field_values[i] = &eval_sentinel_value;
             auto& eval_exp = sort_fields_std[i].eval;
             auto count = sort_fields_std[i].eval_expressions.size();
+
+            if (eval_exp.score_maps.empty()) {
+                for (const auto& score_field: eval_exp.score_fields) {
+                    if (score_field.empty()) {
+                        eval_exp.score_maps.push_back(nullptr);
+                        continue;
+                    }
+                    const auto score_map = sort_index.find(score_field);
+                    if (score_map == sort_index.end()) {
+                        return Option<bool>(400, "The `_eval` term `" + score_field + "` has no sort index.");
+                    }
+                    eval_exp.score_maps.push_back(score_map->second);
+                }
+            }
 
             if (eval_exp.eval_ids_vec.size() == count && eval_exp.eval_ids_count_vec.size() == count) {
                 // Both eval_ids_vec and eval_ids_count_vec have already been initialized in the first group_by pass.

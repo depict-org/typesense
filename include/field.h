@@ -16,6 +16,8 @@
 #include "stemmer_manager.h"
 #include "filter_result_iterator.h"
 
+struct Hasher32;
+
 namespace field_types {
     // first field value indexed will determine the type
     static const std::string AUTO = "auto";
@@ -625,10 +627,15 @@ struct sort_by {
     };
 
     struct eval_t {
+        using score_map_t = spp::sparse_hash_map<uint32_t, int64_t, Hasher32>;
+
         filter_node_t** filter_trees = nullptr; // Array of filter_node_t pointers.
         std::vector<uint32_t*> eval_ids_vec;
         std::vector<uint32_t> eval_ids_count_vec;
         std::vector<int64_t> scores;
+        // Empty for constant-only expressions. In mixed expressions, a null map denotes a constant term.
+        std::vector<std::string> score_fields;
+        std::vector<const score_map_t*> score_maps;
         eval_mode_t mode = first_match;
     };
 
