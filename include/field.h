@@ -16,7 +16,11 @@
 #include "stemmer_manager.h"
 #include "filter_result_iterator.h"
 
-struct Hasher32;
+struct Hasher32 {
+    // Spreads sequence IDs across the sort index buckets.
+    // See https://github.com/greg7mdp/sparsepp/issues/21#issuecomment-270816275.
+    size_t operator()(uint32_t seq_id) const { return (seq_id ^ 2166136261U) * 16777619UL; }
+};
 
 namespace field_types {
     // first field value indexed will determine the type
