@@ -1456,6 +1456,14 @@ Option<bool> Collection::validate_and_standardize_sort_fields(const std::vector<
                     return Option<bool>(400, "The eval expression in sort_by is empty.");
                 }
 
+                Option<bool> parse_filter_op = filter::parse_filter_query(filter_exp, search_schema,
+                                                                          store, doc_id_prefix,
+                                                                          sort_field_std.eval.filter_trees[expression_index],
+                                                                          validate_field_names);
+                if (!parse_filter_op.ok()) {
+                    return Option<bool>(parse_filter_op.code(), "Error parsing eval expression in sort_by clause.");
+                }
+
                 const auto& score_fields = sort_field_std.eval.score_fields;
                 if (!score_fields.empty() && !score_fields[expression_index].empty()) {
                     const auto& score_field = score_fields[expression_index];
@@ -1465,14 +1473,6 @@ Option<bool> Collection::validate_and_standardize_sort_fields(const std::vector<
                         return Option<bool>(400, "The `_eval` term `" + score_field +
                                                   "` must name an int32 or int64 field with `sort: true`.");
                     }
-                }
-
-                Option<bool> parse_filter_op = filter::parse_filter_query(filter_exp, search_schema,
-                                                                          store, doc_id_prefix,
-                                                                          sort_field_std.eval.filter_trees[expression_index],
-                                                                          validate_field_names);
-                if (!parse_filter_op.ok()) {
-                    return Option<bool>(parse_filter_op.code(), "Error parsing eval expression in sort_by clause.");
                 }
             }
 

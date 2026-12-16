@@ -4122,6 +4122,13 @@ TEST_F(CollectionSortingTest, EvalSumFieldTermRejectsMalformed) {
         ASSERT_FALSE(search_op.ok());
         ASSERT_EQ(400, search_op.code());
     }
+
+    // Clients use the filter error to recover when the inventory field is missing from the collection.
+    req_params["sort_by"] = "_eval([(nofield:>0):5*nofield], mode: sum):desc";
+    const auto missing_filter_op = collectionManager.do_search(req_params, embedded_params, json_res, now_ts);
+    ASSERT_FALSE(missing_filter_op.ok());
+    ASSERT_EQ(400, missing_filter_op.code());
+    ASSERT_EQ("Error parsing eval expression in sort_by clause.", missing_filter_op.error());
 }
 
 TEST_F(CollectionSortingTest, EvalSumAddsEveryMatchingExpression) {
