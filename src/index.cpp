@@ -5833,6 +5833,7 @@ static inline __int128 eval_term_score(const sort_by::eval_t& eval, size_t term_
 
     const auto& score_map = *eval.score_maps[term_index];
     const auto value = score_map.find(seq_id);
+    // A missing field value contributes zero to the sum.
     return value == score_map.end() ? 0 : weight * value->second;
 }
 
