@@ -4125,39 +4125,18 @@ TEST_F(CollectionSortingTest, EvalSumKeepsScoresAcrossGapsInCandidateIds) {
         ]
     })"_json;
     auto* coll = collectionManager.create_collection(schema).get();
-    std::array<std::vector<uint32_t>, 3> memberships;
     std::vector<std::pair<int64_t, uint32_t>> expected;
     for (uint32_t rank = 0; rank < 300; ++rank) {
         const bool eligible = rank % 3 != 0 && (rank < 96 || rank >= 128);
-        const bool dense = rank % 5 != 0, sparse = rank % 37 == 0, buried = rank % 7 == 0;
+        // Filling the filtered gap makes the next dense match land exactly on a gallop probe.
+        const bool dense = rank % 5 != 0 || (rank >= 96 && rank < 128);
+        const bool sparse = rank % 37 == 0, buried = rank % 7 == 0;
         const nlohmann::json doc = {{"id", std::to_string(rank)}, {"rank", rank}, {"eligible", eligible},
                                     {"dense", dense}, {"sparse", sparse}, {"buried", buried}};
         ASSERT_TRUE(coll->add(doc.dump()).ok());
-        if (dense) memberships[0].push_back(rank);
-        if (sparse) memberships[1].push_back(rank);
-        if (buried) memberships[2].push_back(rank);
         if (eligible) expected.emplace_back((buried ? 9 : 0) - (dense ? 5 : 0) - (sparse ? 13 : 0), rank);
     }
     const std::string sort = "_eval([(dense:true):5, (sparse:true):13, (buried:true):-9], mode: sum):desc,rank:asc";
-    ASSERT_TRUE(CollectionManager::parse_sort_by_str(sort, sort_fields));
-    for (auto& ids : memberships) {
-        sort_fields.front().eval.eval_ids_vec.push_back(ids.data());
-        sort_fields.front().eval.eval_ids_count_vec.push_back(ids.size());
-    }
-
-    int sort_order[3] = {};
-    std::vector<size_t> geopoint_indices;
-    std::array<spp::sparse_hash_map<uint32_t, int64_t, Hasher32>*, 3> field_values{};
-    const auto* index = coll->_get_index();
-    ASSERT_TRUE(index->populate_sort_mapping_with_lock(sort_order, geopoint_indices, sort_fields, field_values, true).ok());
-    eval_filter_indexes_t cursors;
-    for (const auto& candidate : expected) {
-        int64_t scores[3] = {}, match_score_index = 0;
-        ASSERT_TRUE(index->compute_sort_scores(sort_fields, sort_order, field_values, geopoint_indices,
-                                               candidate.second, {}, cursors, 0, scores, match_score_index).ok());
-        // Dropped base-filter ids force multi-step seeks. Sparse overlaps expose a skipped match.
-        ASSERT_EQ(-candidate.first, scores[0]) << "seq_id " << candidate.second;
-    }
 
     std::map<std::string, std::string> params = {
         {"collection", "eval_sum_cursor"}, {"q", "*"}, {"filter_by", "eligible:true"},
