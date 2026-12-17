@@ -7,6 +7,10 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <shared_mutex>
 #include <option.h>
 #include <rocksdb/db.h>
@@ -63,6 +67,13 @@ private:
     // So we use unique lock only for assignment, but shared locks for all other operations on DB
     mutable std::shared_mutex mutex;
     uint64_t reload_count = 0;
+    struct CompactionRange { std::string begin, end; std::chrono::steady_clock::time_point queued; };
+    std::deque<CompactionRange> compaction_ranges;
+    std::mutex compaction_mutex;
+    std::condition_variable compaction_ready;
+    std::thread compaction_thread;
+    std::atomic<bool> compaction_canceled{false};
+    bool compaction_stopped = false;
 
     rocksdb::Status init_db(int32_t ttl);
 
@@ -122,6 +133,7 @@ public:
     rocksdb::Status delete_range(const std::string& begin_key, const std::string& end_key);
 
     rocksdb::Status compact_range(const rocksdb::Slice& begin_key, const rocksdb::Slice& end_key);
+    void compact_range_in_background(const std::string& begin_key, const std::string& end_key);
 
     rocksdb::Status compact_dropped_range(const rocksdb::Slice& begin_key, const rocksdb::Slice& end_key,
                                           uint64_t expected_reload_count);
