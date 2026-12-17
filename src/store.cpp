@@ -337,6 +337,7 @@ rocksdb::Status Store::compact_range(const rocksdb::Slice& begin_key, const rock
 void Store::compact_range_in_background(const std::string& begin_key, const std::string& end_key) {
     std::lock_guard queue_lock(compaction_mutex);
     compaction_ranges.push_back({begin_key, end_key, std::chrono::steady_clock::now()});
+    // One range runs at a time because RocksDB serializes overlapping manual compactions and parallel jobs add temporary disk (Paris had 15-27 GiB free during reclaim on 19 Nov, FI#1797); owner: w28's fork lane; delete this limit when logged queue_wait_ms exceeds 3600000 (3600 s), switching to one thread per job.
     if(!compaction_thread.joinable()) { compaction_thread = std::thread([this] {
         std::unique_lock queue_lock(compaction_mutex);
         while(true) {
@@ -366,6 +367,8 @@ void Store::compact_range_in_background(const std::string& begin_key, const std:
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
             const auto id = range.begin.substr(0, range.begin.find('_'));
             if(unavailable || (!status.ok() && !requeue)) { LOG(ERROR) << "Drop compaction collection=" << id
+                << (unavailable ? " Could not reclaim the dropped collection's key range because the snapshot load failed and the database is unavailable. Its documents are already deleted, but disk space stays used; the range stays queued and runs after the next successful snapshot load."
+                                : " Failed to reclaim the dropped collection's key range because RocksDB flush or compaction returned an error; this job will not retry. Its documents are already deleted, but disk space stays used until POST /operations/db/compact_dropped on this member or RocksDB's automatic compaction reclaims it.")
                 << " range=[" << range.begin << "," << range.end << ") status=" << (unavailable ? "DB unavailable after reload" : status.ToString()) << " elapsed_ms=" << elapsed; }
             LOG(INFO) << "Drop compaction collection=" << id << " elapsed_ms=" << elapsed << " queue_wait_ms="
                 << std::chrono::duration_cast<std::chrono::milliseconds>(started - range.queued).count()
