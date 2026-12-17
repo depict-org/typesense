@@ -1445,21 +1445,34 @@ Option<bool> Collection::validate_and_standardize_sort_fields(const std::vector<
             sort_field_std.eval.filter_trees = new filter_node_t*[count]{nullptr};
             sort_field_std.eval_expressions = _sort_field.eval_expressions;
             sort_field_std.eval.scores = _sort_field.eval.scores;
+            sort_field_std.eval.score_fields = _sort_field.eval.score_fields;
             sort_field_std.eval.mode = _sort_field.eval.mode;
             sort_field_std.type = sort_by::eval_expression;
             auto doc_id_prefix = std::to_string(collection_id) + "_" + DOC_ID_PREFIX + "_";
 
-            for (uint32_t j = 0; j < count; j++) {
-                auto const& filter_exp = _sort_field.eval_expressions[j];
+            for (size_t expression_index = 0; expression_index < count; expression_index++) {
+                auto const& filter_exp = _sort_field.eval_expressions[expression_index];
                 if (filter_exp.empty()) {
                     return Option<bool>(400, "The eval expression in sort_by is empty.");
                 }
 
                 Option<bool> parse_filter_op = filter::parse_filter_query(filter_exp, search_schema,
-                                                                          store, doc_id_prefix, sort_field_std.eval.filter_trees[j],
+                                                                          store, doc_id_prefix,
+                                                                          sort_field_std.eval.filter_trees[expression_index],
                                                                           validate_field_names);
                 if (!parse_filter_op.ok()) {
                     return Option<bool>(parse_filter_op.code(), "Error parsing eval expression in sort_by clause.");
+                }
+
+                const auto& score_fields = sort_field_std.eval.score_fields;
+                if (!score_fields.empty() && !score_fields[expression_index].empty()) {
+                    const auto& score_field = score_fields[expression_index];
+                    const auto schema_field = search_schema.find(score_field);
+                    if (schema_field == search_schema.end() || !schema_field->sort ||
+                        (schema_field->type != field_types::INT32 && schema_field->type != field_types::INT64)) {
+                        return Option<bool>(400, "The `_eval` term `" + score_field +
+                                                  "` must name an int32 or int64 field with `sort: true`.");
+                    }
                 }
             }
 

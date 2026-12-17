@@ -4039,6 +4039,98 @@ TEST_F(CollectionSortingTest, ReferenceAndNormalEvalKeepSeparateCursors) {
     collectionManager.drop_collection("eval_prod");
 }
 
+TEST_F(CollectionSortingTest, EvalSumFieldTermMultipliesTheValue) {
+    auto schema = R"({
+        "name": "eval_sum_field",
+        "fields": [
+            {"name": "share", "type": "int32", "sort": true, "optional": true},
+            {"name": "tag", "type": "string"},
+            {"name": "wide", "type": "int64", "sort": true, "optional": true}
+        ]
+    })"_json;
+
+    auto collection = collectionManager.create_collection(schema);
+    ASSERT_TRUE(collection.ok()) << collection.error();
+    for (const auto* document: {
+            R"({"id":"missing","tag":"x"})",
+            R"({"id":"three_tenths","share":300000,"tag":"y"})",
+            R"({"id":"one_third","share":333333,"tag":"x"})",
+            R"({"id":"zero","share":0,"tag":"y","wide":-9223372036854775808})",
+            R"({"id":"all","share":1000000,"tag":"y"})"}) {
+        ASSERT_TRUE(collection.get()->add(document).ok());
+    }
+
+    std::map<std::string, std::string> req_params = {
+            {"collection", "eval_sum_field"},
+            {"q", "*"},
+            {"sort_by", "_eval([(share:>0 || tag:=x):-50 * share, (tag:=x):20], mode: sum):desc"}
+    };
+    nlohmann::json embedded_params;
+    std::string json_res;
+    const auto now_ts = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    auto search_op = collectionManager.do_search(req_params, embedded_params, json_res, now_ts);
+    ASSERT_TRUE(search_op.ok()) << search_op.error();
+    const auto hits = nlohmann::json::parse(json_res)["hits"];
+    const std::vector<std::string> expected = {"missing", "zero", "three_tenths", "one_third", "all"};
+    ASSERT_EQ(expected.size(), hits.size());
+    for (size_t rank = 0; rank < expected.size(); rank++) {
+        ASSERT_EQ(expected[rank], hits[rank]["document"]["id"]);
+    }
+
+    // Both positive products match zero. Their sum saturates instead of wrapping below the other documents.
+    req_params["sort_by"] = "_eval([(share:0):-9223372036854775808*wide, "
+                            "(share:0):-9223372036854775808*wide], mode: sum):desc";
+    search_op = collectionManager.do_search(req_params, embedded_params, json_res, now_ts);
+    ASSERT_TRUE(search_op.ok()) << search_op.error();
+    ASSERT_EQ("zero", nlohmann::json::parse(json_res)["hits"][0]["document"]["id"]);
+}
+
+TEST_F(CollectionSortingTest, EvalSumFieldTermRejectsMalformed) {
+    auto schema = R"({
+        "name": "eval_sum_field_malformed",
+        "fields": [
+            {"name": "share", "type": "int32", "sort": true},
+            {"name": "float_field", "type": "float", "sort": true},
+            {"name": "unsorted_int", "type": "int32", "sort": false}
+        ]
+    })"_json;
+
+    auto collection = collectionManager.create_collection(schema);
+    ASSERT_TRUE(collection.ok()) << collection.error();
+    ASSERT_TRUE(collection.get()->add(R"({"share":1,"float_field":1.0,"unsorted_int":1})").ok());
+
+    std::map<std::string, std::string> req_params = {{"collection", "eval_sum_field_malformed"}, {"q", "*"}};
+    nlohmann::json embedded_params;
+    std::string json_res;
+    const auto now_ts = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
+    for (const auto* sort_by: {
+            "_eval([(share:>0):5*], mode: sum):desc",
+            "_eval([(share:>0):*share], mode: sum):desc",
+            "_eval([(share:>0):5.5*share], mode: sum):desc",
+            "_eval([(share:>0):9223372036854775808*share], mode: sum):desc",
+            "_eval([(share:>0):5*nofield], mode: sum):desc",
+            "_eval([(share:>0):5*float_field], mode: sum):desc",
+            "_eval([(share:>0):5*unsorted_int], mode: sum):desc",
+            "_eval([(share:>0):5*share]):desc"}) {
+        SCOPED_TRACE(sort_by);
+        req_params["sort_by"] = sort_by;
+        const auto search_op = collectionManager.do_search(req_params, embedded_params, json_res, now_ts);
+        ASSERT_FALSE(search_op.ok());
+        ASSERT_EQ(400, search_op.code());
+    }
+
+    // Clients use the filter error to recover when the inventory field is missing from the collection.
+    req_params["sort_by"] = "_eval([(nofield:>0):5*nofield], mode: sum):desc";
+    const auto missing_filter_op = collectionManager.do_search(req_params, embedded_params, json_res, now_ts);
+    ASSERT_FALSE(missing_filter_op.ok());
+    ASSERT_EQ(400, missing_filter_op.code());
+    ASSERT_EQ("Error parsing eval expression in sort_by clause.", missing_filter_op.error());
+}
+
 TEST_F(CollectionSortingTest, EvalSumAddsEveryMatchingExpression) {
     // `_eval` scores the first matching expression only; `mode: sum` adds them all up. The two
     // produce a different order for the same rules, which is what this asserts.
