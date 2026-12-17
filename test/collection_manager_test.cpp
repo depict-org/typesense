@@ -1,18 +1,26 @@
 #include <gtest/gtest.h>
 #include <rocksdb/metadata.h>
+#include <chrono>
+#include <shared_mutex>
+#include <sparsepp.h>
 #include <string>
 #include <vector>
 #include <fstream>
 #include <future>
 #include <random>
-#include <collection_manager.h>
 #include "analytics_manager.h"
 #include "string_utils.h"
 #include "collection.h"
+#include "auth_manager.h"
+#include "batched_indexer.h"
 #include "synonym_index.h"
 #include "synonym_index_manager.h"
 #include "curation_index_manager.h"
 #include "search_analytics.h"
+
+#define private public
+#include "collection_manager.h"
+#undef private
 
 class CollectionManagerTest : public ::testing::Test {
 protected:
@@ -95,6 +103,17 @@ protected:
         Config::get_instance().set_enable_search_analytics(false);
     }
 };
+
+TEST_F(CollectionManagerTest, AlterStatusAllowsConcurrentManagerReaders) {
+    std::shared_lock manager_lock(collectionManager.mutex);
+    auto status = std::async(std::launch::async, [this] {
+        return collectionManager.get_collection_alter_status();
+    });
+
+    EXPECT_EQ(status.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    manager_lock.unlock();
+    ASSERT_TRUE(status.get().ok());
+}
 
 TEST_F(CollectionManagerTest, DropCompactionLetsWritesAndAliasSwapsFinish) {
     // PauseBackgroundWork holds the drop's flush in progress on purpose; writers and alias swaps must still finish.
