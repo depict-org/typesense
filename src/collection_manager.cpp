@@ -2641,7 +2641,7 @@ Option<nlohmann::json> CollectionManager::get_collection_alter_status() const {
         return Option<nlohmann::json>(400, "No collections are added.");
     }
 
-    std::unique_lock lock(mutex);
+    std::shared_lock lock(mutex);
 
     for(const auto& kv : collections) {
         auto op = kv.second->get_alter_schema_status();
