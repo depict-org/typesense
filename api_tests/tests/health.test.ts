@@ -64,7 +64,10 @@ describe(`${Phases.NO_PHASE} health pool`, () => {
       });
       const [status, health, searchResult] = await Promise.allSettled([
         request("/status", { signal }),
-        request("/health", { signal }),
+        request("/health", { signal }).then(async response => ({
+          status: response.status,
+          body: HealthResponse.parse(await response.json()),
+        })),
         search,
       ]);
       expect(searchResult).toMatchObject({ status: "rejected", reason: { name: "TimeoutError" } });
@@ -72,7 +75,7 @@ describe(`${Phases.NO_PHASE} health pool`, () => {
       expect(status.value.status).toBe(200);
       if (health.status === "rejected") throw new Error("GET /health failed while the main worker was occupied", { cause: health.reason });
       expect(health.value.status).toBe(200);
-      expect(HealthResponse.parse(await health.value.json()).ok).toBe(true);
+      expect(health.value.body.ok).toBe(true);
     } finally {
       releaseWorker.resolve();
       await proxy;
