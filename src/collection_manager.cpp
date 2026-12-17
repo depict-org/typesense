@@ -914,8 +914,7 @@ Option<nlohmann::json> CollectionManager::drop_collection(const std::string& col
         store->delete_range(del_key_prefix, del_end_prefix);
 
         if(compact_store) {
-            store->flush();
-            store->compact_range(del_key_prefix, del_end_prefix);
+            store->compact_range_in_background(del_key_prefix, del_end_prefix);
         }
 
         store->remove(Collection::get_next_seq_id_key(actual_coll_name));
