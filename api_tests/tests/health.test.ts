@@ -115,17 +115,20 @@ describe(`${Phases.NO_PHASE} health pool`, () => {
       }
 
       await occupyWorker();
+      const exportStartedAt = performance.now();
       const signal = AbortSignal.timeout(2000);
       const [exportResult, searchResult] = await Promise.allSettled([
         request(`${documentsPath}/export?batch_size=1`, { signal }).then(async response => ({
           status: response.status,
           body: await response.text(),
+          elapsedMs: performance.now() - exportStartedAt,
         })),
         request("/multi_search", { method: "POST", body: JSON.stringify({ searches: [] }), signal }),
       ]);
       expect(searchResult).toMatchObject({ status: "rejected", reason: { name: "TimeoutError" } });
       if (exportResult.status === "rejected") throw exportResult.reason;
       expect(exportResult.value.status).toBe(200);
+      expect(exportResult.value.elapsedMs).toBeLessThan(2000);
       expect(exportResult.value.body.trimEnd().split("\n").map(line => JSON.parse(line).id).sort()).toEqual(ids);
     });
   });
