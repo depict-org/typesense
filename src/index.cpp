@@ -3510,6 +3510,7 @@ void process_results_bruteforce(filter_result_iterator_t* filter_result_iterator
 
 #ifdef TEST_BUILD
     thread_local size_t testing_curated_second_pass_entries = 0;
+    thread_local size_t testing_per_field_query_passes = 0;
     thread_local size_t testing_curated_second_pass_unmaterialized_entries = 0;
     thread_local size_t testing_hnsw_filter_entries = 0;
     thread_local size_t testing_hnsw_unmaterialized_filter_entries = 0;
@@ -4026,6 +4027,54 @@ Option<bool> Index::search(std::vector<query_tokens_t>& field_query_tokens, cons
                                                           enable_typos_for_alpha_numerical_tokens);
         if (!fuzzy_search_fields_op.ok()) {
             return fuzzy_search_fields_op;
+        }
+
+        const auto& lead_tokens = field_query_tokens[0].q_include_tokens;
+        const auto same_tokens = [](const auto& left, const auto& right) {
+            return std::equal(left.begin(), left.end(), right.begin(), right.end(),
+                              [](const token_t& lhs, const token_t& rhs) { return lhs.value == rhs.value; });
+        };
+        std::vector<std::vector<size_t>> token_groups;
+        for(size_t i = 1; i < num_search_fields; ++i) {
+            const auto& tokens = field_query_tokens[i].q_include_tokens;
+            if(same_tokens(lead_tokens, tokens)) {
+                continue;
+            }
+            auto group = std::find_if(token_groups.begin(), token_groups.end(), [&](const auto& fields) {
+                return same_tokens(tokens, field_query_tokens[fields.front()].q_include_tokens);
+            });
+            if(group == token_groups.end()) {
+                token_groups.push_back({i});
+            } else {
+                group->push_back(i);
+            }
+        }
+        for(const auto& group : token_groups) {
+            std::vector<search_field_t> fields;
+            std::vector<bool> field_prefixes;
+            for(auto index : group) {
+                fields.push_back(the_fields[index]);
+                field_prefixes.push_back(the_fields[index].prefix);
+            }
+            std::set<uint64> field_query_hashes;
+#ifdef TEST_BUILD
+            ++testing_per_field_query_passes;
+#endif
+            // Score the alternate token list as a whole-query synonym of the leading list.
+            auto field_search = fuzzy_search_fields(
+                fields, field_query_tokens[group.front()].q_include_tokens, {}, match_type,
+                excluded_result_ids, excluded_result_ids_size, filter_result_iterator, curated_ids_sorted,
+                sort_fields_std, num_typos, searched_queries, qtoken_set, topster, groups_processed,
+                all_result_ids, all_result_ids_len, group_limit, group_by_fields, group_missing_values,
+                prioritize_exact_match, prioritize_token_position, prioritize_num_matching_fields,
+                field_query_hashes, token_order, field_prefixes, typo_tokens_threshold, exhaustive_search,
+                max_candidates, min_len_1typo, min_len_2typo,
+                syn_orig_num_tokens == -1 ? int(lead_tokens.size()) : syn_orig_num_tokens, lead_tokens.size(),
+                true, false, sort_order, field_values, geopoint_indices, is_group_by_first_pass,
+                group_by_missing_value_ids, enable_typos_for_numerical_tokens, enable_typos_for_alpha_numerical_tokens);
+            if(!field_search.ok()) {
+                return field_search;
+            }
         }
 
         // try split/joining tokens if no results are found

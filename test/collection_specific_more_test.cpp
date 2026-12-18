@@ -47,7 +47,87 @@ protected:
         collectionManager.dispose();
         delete store;
     }
+
+    nlohmann::json search_exact_tokens(const std::string& collection, const std::string& query,
+                                       const std::string& query_by) {
+        std::map<std::string, std::string> params = {
+            {"collection", collection}, {"q", query}, {"query_by", query_by},
+            {"num_typos", "0"}, {"prefix", "false"}, {"drop_tokens_threshold", "0"},
+            {"split_join_tokens", "off"}
+        };
+        nlohmann::json embedded_params;
+        std::string response;
+        const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        auto result = collectionManager.do_search(params, embedded_params, response, now);
+        EXPECT_TRUE(result.ok()) << result.error();
+        return result.ok() ? nlohmann::json::parse(response) : nlohmann::json{};
+    }
+
+    void add_mixed_tokeniser_collection() {
+        auto schema = R"({
+            "name": "mixed",
+            "symbols_to_index": ["-"],
+            "fields": [
+                {"name": "title", "type": "string", "locale": "nl", "stem": true},
+                {"name": "skus", "type": "string[]"}
+            ]
+        })"_json;
+        auto created = collectionManager.create_collection(schema);
+        ASSERT_TRUE(created.ok()) << created.error();
+        ASSERT_TRUE(created.get()->add(
+            R"({"id":"code","title":"lamp","skus":["14639-01-3280"]})").ok());
+    }
 };
+
+TEST_F(CollectionSpecificMoreTest, PerFieldQueryTokensHyphenatedSku) {
+    ASSERT_NO_FATAL_FAILURE(add_mixed_tokeniser_collection());
+    auto results = search_exact_tokens("mixed", "14639-01-3280", "title,skus");
+
+    ASSERT_EQ(1, results["found"]);
+    ASSERT_EQ("code", results["hits"][0]["document"]["id"]);
+    ASSERT_EQ(0, results["hits"][0]["text_match_info"]["num_tokens_dropped"]);
+}
+
+TEST_F(CollectionSpecificMoreTest, PerFieldQueryTokensStemmedTitle) {
+    auto schema = R"({
+        "name": "stemmed",
+        "fields": [
+            {"name": "sku", "type": "string"},
+            {"name": "title", "type": "string", "stem": true}
+        ]
+    })"_json;
+    auto created = collectionManager.create_collection(schema);
+    ASSERT_TRUE(created.ok()) << created.error();
+    ASSERT_TRUE(created.get()->add(R"({"id":"glasses","sku":"SLG123","title":"sunglasses"})").ok());
+    auto& synonym_manager = SynonymIndexManager::get_instance();
+    ASSERT_TRUE(synonym_manager.add_synonym_index("longer_synonym").ok());
+    ASSERT_TRUE(synonym_manager.upsert_synonym_item("longer_synonym",
+        R"({"id":"sunglasses","root":"sunglasses","synonyms":["sun glasses"]})"_json).ok());
+    ASSERT_TRUE(created.get()->set_synonym_sets({"longer_synonym"}).ok());
+    auto results = search_exact_tokens("stemmed", "sunglasses", "sku,title");
+
+    ASSERT_EQ(1, results["found"]);
+    ASSERT_EQ("glasses", results["hits"][0]["document"]["id"]);
+    ASSERT_EQ(2, results["hits"][0]["text_match_info"]["tokens_matched"]);
+}
+
+TEST_F(CollectionSpecificMoreTest, PerFieldQueryTokensExtraPassCount) {
+    ASSERT_NO_FATAL_FAILURE(add_mixed_tokeniser_collection());
+    auto same = collectionManager.create_collection(
+        "same", 1, {field("title", field_types::STRING, false), field("description", field_types::STRING, false)});
+    ASSERT_TRUE(same.ok()) << same.error();
+    ASSERT_TRUE(same.get()->add(R"({"title":"lamp","description":"lamp"})").ok());
+    testing_per_field_query_passes = 0;
+
+    EXPECT_EQ(1, search_exact_tokens("same", "lamp", "title,description")["found"]);
+    EXPECT_EQ(0, testing_per_field_query_passes);
+    EXPECT_EQ(1, search_exact_tokens("mixed", "lamp", "title,skus")["found"]);
+    EXPECT_EQ(0, testing_per_field_query_passes);
+
+    search_exact_tokens("mixed", "14639-01-3280", "title,skus");
+    EXPECT_EQ(1, testing_per_field_query_passes);
+}
 
 TEST_F(CollectionSpecificMoreTest, QueryLongerThanMaxQueryLengthIsRejected) {
     // Paris P1 2026-11-19: reject pasted text before tokenization, counting UTF-8 code points.
