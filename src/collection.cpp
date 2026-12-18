@@ -2814,7 +2814,7 @@ Option<bool> Collection::init_index_search_args(collection_search_args_t& coll_a
         }
     } else {
         field_query_tokens.emplace_back(query_tokens_t{});
-        auto most_weighted_field = search_schema.at(weighted_search_fields[0].name);
+        const auto& most_weighted_field = search_schema.at(weighted_search_fields[0].name);
         const std::string & field_locale = most_weighted_field.locale;
 
         parse_search_query(query, q_include_tokens, q_unstemmed_tokens,
@@ -2825,6 +2825,7 @@ Option<bool> Collection::init_index_search_args(collection_search_args_t& coll_a
 
         // process filter curations first, before synonyms (order is important)
 
+        const auto original_token_count = q_include_tokens.size();
         // included_ids, excluded_ids
         process_filter_sort_curations(filter_sort_curations, q_include_tokens, token_order, filter_tree_root_guard,
                                  included_ids, excluded_ids, curation_metadata, curated_sort_by, enable_typos_for_numerical_tokens,
@@ -2849,9 +2850,41 @@ Option<bool> Collection::init_index_search_args(collection_search_args_t& coll_a
             }
         }
 
+        const auto tokenizer_key = [&](const field& search_field) {
+            return std::tie(search_field.locale, search_field.stem, search_field.stem_dictionary,
+                            search_field.symbols_to_index.empty() ? symbols_to_index : search_field.symbols_to_index,
+                            search_field.token_separators.empty() ? token_separators : search_field.token_separators);
+        };
+        const auto lead_key = tokenizer_key(most_weighted_field);
+        std::map<decltype(tokenizer_key(most_weighted_field)), std::vector<token_t>> tokenizer_cache;
         for(size_t i = 1; i < weighted_search_fields.size(); i++) {
-            field_query_tokens.emplace_back(query_tokens_t{});
-            field_query_tokens[i] = field_query_tokens[0];
+            field_query_tokens.push_back(field_query_tokens[0]);
+            // Preserve the leading query when a curation removes tokens or the search is a wildcard.
+            if(pre_segmented_query || q_include_tokens.size() != original_token_count ||
+               q_include_tokens.empty() || q_include_tokens.front() == "*") {
+                continue;
+            }
+            const auto& search_field = search_schema.at(weighted_search_fields[i].name);
+            const auto key = tokenizer_key(search_field);
+            if(key == lead_key) {
+                continue;
+            }
+            auto [cached, inserted] = tokenizer_cache.try_emplace(key);
+            if(inserted) {
+                std::vector<std::string> tokens, unstemmed;
+                std::vector<std::vector<std::string>> excludes, phrases;
+                parse_search_query(query, tokens, unstemmed, excludes, phrases, search_field.locale,
+                                   pre_segmented_query, stopwords_set, search_field.get_stemmer(),
+                                   search_field.symbols_to_index, search_field.token_separators);
+                if(tokens != q_include_tokens && !tokens.empty() && tokens.front() != "*") {
+                    for(size_t pos = 0; pos < tokens.size(); ++pos) {
+                        cached->second.emplace_back(pos, tokens[pos], pos + 1 == tokens.size(), tokens[pos].size(), 0);
+                    }
+                }
+            }
+            if(!cached->second.empty()) {
+                field_query_tokens[i].q_include_tokens = cached->second;
+            }
         }
     }
 
