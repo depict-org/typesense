@@ -268,9 +268,10 @@ TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsSkipOnlyEquivalentStemMatchPhr
     EXPECT_EQ(reduce({"vehicles"}, false), reduce({"vehicles"}));
 
     SynonymIndex second(store, "stem-equivalent-second");
+    synonym_t second_synonym;
     ASSERT_TRUE(synonym_t::parse(R"({"id":"other","root":"cars","synonyms":["vehicles"],"locale":"en"})"_json,
-                                synonym).ok());
-    ASSERT_TRUE(second.add_synonym(synonym).ok());
+                                second_synonym).ok());
+    ASSERT_TRUE(second.add_synonym(second_synonym).ok());
     const std::vector<std::string> stems{"car"};
     for(const auto& order : std::vector<std::vector<const SynonymIndex*>>{{&index, &second}, {&second, &index}}) {
         std::vector<std::vector<std::string>> result;
@@ -278,9 +279,10 @@ TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsSkipOnlyEquivalentStemMatchPhr
                                                               false, 0, 0, UINT64_MAX, &stems));
         EXPECT_EQ((std::vector<std::vector<std::string>>{{"vehicles"}}), result);
     }
+    synonym_t shoe_synonym;
     ASSERT_TRUE(synonym_t::parse(R"({"id":"shoe","root":"shoe","synonyms":["model200","shoe","trainer"],"locale":"en"})"_json,
-                                synonym).ok());
-    ASSERT_TRUE(index.add_synonym(synonym).ok());
+                                shoe_synonym).ok());
+    ASSERT_TRUE(index.add_synonym(shoe_synonym).ok());
     EXPECT_EQ((std::vector<std::vector<std::string>>{{"model200"}, {"trainer"}}), reduce({"shoes"}));
 }
 
