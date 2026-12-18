@@ -243,10 +243,10 @@ TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsSkipMissingLookupEntries) {
     }
 }
 
-TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsDeduplicateSearchExpansions) {
-    SynonymIndex index(store, "stem-deduplicate");
+TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsSkipOnlyEquivalentStemMatchPhrases) {
+    SynonymIndex index(store, "stem-equivalent");
     synonym_t synonym;
-    ASSERT_TRUE(synonym_t::parse(R"({"id":"cars","synonyms":["car","cars","vehicle","vehicles"],"locale":"en"})"_json,
+    ASSERT_TRUE(synonym_t::parse(R"({"id":"cars","synonyms":["car","vehicle","vehicles"],"locale":"en"})"_json,
                                 synonym).ok());
     ASSERT_TRUE(index.add_synonym(synonym).ok());
     auto reduce = [&](const std::vector<std::string>& words, bool use_stems = true) {
@@ -258,12 +258,16 @@ TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsDeduplicateSearchExpansions) {
                                             use_stems ? &stems : nullptr));
         return result;
     };
-    EXPECT_EQ((std::vector<std::vector<std::string>>{{"vehicle"}}), reduce({"cars"}));
-    EXPECT_EQ((std::vector<std::vector<std::string>>{{"car"}}), reduce({"vehicles"}));
-    EXPECT_EQ((std::vector<std::vector<std::string>>{{"black", "vehicle"}}), reduce({"black", "cars"}));
-    EXPECT_EQ((std::vector<std::vector<std::string>>{{"car"}, {"vehicle"}, {"vehicles"}}), reduce({"cars"}, false));
+    // The plural is absent from the rule. Only its equivalent matched phrase is skipped.
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"vehicle"}, {"vehicles"}}), reduce({"cars"}));
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"black", "vehicle"}, {"black", "vehicles"}}),
+              reduce({"black", "cars"}));
+    EXPECT_TRUE(reduce({"cars"}, false).empty());
+    // Exact matches retain every expansion from the existing raw lookup.
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"car"}, {"vehicle"}}), reduce({"vehicles"}));
+    EXPECT_EQ(reduce({"vehicles"}, false), reduce({"vehicles"}));
 
-    SynonymIndex second(store, "stem-deduplicate-second");
+    SynonymIndex second(store, "stem-equivalent-second");
     ASSERT_TRUE(synonym_t::parse(R"({"id":"other","root":"cars","synonyms":["vehicles"],"locale":"en"})"_json,
                                 synonym).ok());
     ASSERT_TRUE(second.add_synonym(synonym).ok());
@@ -272,9 +276,40 @@ TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsDeduplicateSearchExpansions) {
         std::vector<std::vector<std::string>> result;
         ASSERT_TRUE(SynonymIndex::synonym_reduction_across_sets(order, {"cars"}, "en", result,
                                                               false, 0, 0, UINT64_MAX, &stems));
-        ASSERT_EQ(1, result.size());
-        EXPECT_EQ("vehicl", StemmerManager::get_instance().get_stemmer("en")->stem(result[0][0]));
+        EXPECT_EQ((std::vector<std::vector<std::string>>{{"vehicles"}}), result);
     }
+    ASSERT_TRUE(synonym_t::parse(R"({"id":"shoe","root":"shoe","synonyms":["model200","shoe","trainer"],"locale":"en"})"_json,
+                                synonym).ok());
+    ASSERT_TRUE(index.add_synonym(synonym).ok());
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"model200"}, {"trainer"}}), reduce({"shoes"}));
+}
+
+TEST_F(CollectionSynonymsTest, ExactSynonymHitOrderOnStemmedFieldKeepsForkMainOrder) {
+    auto schema = R"({
+        "name":"exact_synonym_order",
+        "fields":[
+            {"name":"title","type":"string","locale":"en","stem":true},
+            {"name":"popularity","type":"int32"}
+        ],
+        "default_sorting_field":"popularity",
+        "synonym_sets":["index"]
+    })"_json;
+    auto created = collectionManager.create_collection(schema);
+    ASSERT_TRUE(created.ok()) << created.error();
+    auto collection = created.get();
+    ASSERT_TRUE(collection->add(R"({"id":"shoe","title":"shoe","popularity":100})").ok());
+    ASSERT_TRUE(collection->add(R"({"id":"sneaker","title":"sneaker","popularity":1})").ok());
+    ASSERT_TRUE(manager.upsert_synonym_item("index", R"({
+        "id":"footwear","synonyms":["shoe","shoes","sneaker","running shoe"],"locale":"en"
+    })"_json).ok());
+    auto result = collection->search("shoe", {"title"}, "", {}, {}, {0}, 10, 1,
+                                     FREQUENCY, {false}, 0).get();
+    ASSERT_EQ(2, result["found"]);
+    ASSERT_EQ(2, result["hits"].size());
+    // Fork main keeps the shoes expansion, so the literal shoe retains its synonym score.
+    EXPECT_EQ("shoe", result["hits"][0]["document"]["id"]);
+    EXPECT_EQ("sneaker", result["hits"][1]["document"]["id"]);
+    collectionManager.drop_collection("exact_synonym_order");
 }
 
 TEST_F(CollectionSynonymsTest, SynonymReductionOnLongQueryKeepsCappedExpansions) {
