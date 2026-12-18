@@ -37,6 +37,8 @@ void SynonymIndex::add_stemmed_synonym(const synonym_t& synonym) {
         if(!stem_key_allowed(synonym.root)) {
             return;
         }
+        // Trie insertion and removal use raw_root to identify a one-way rule.
+        normalized.raw_root = synonym.raw_root;
         normalized.root = stem(synonym.root);
         normalized.synonyms.clear();
     } else {
