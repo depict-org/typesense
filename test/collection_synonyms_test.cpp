@@ -2144,3 +2144,31 @@ TEST_F(CollectionSynonymsTest, SynonymResolutionPreferExactMatch) {
     ASSERT_EQ("1", res["hits"][0]["document"]["id"].get<std::string>());
     ASSERT_EQ("headphones", res["hits"][0]["document"]["title"].get<std::string>());
 }
+TEST_F(CollectionSynonymsTest, ExactSynonymHitOrderOnStemmedFieldKeepsForkMainOrder) {
+    auto schema = R"({
+        "name":"exact_synonym_order",
+        "fields":[
+            {"name":"title","type":"string","locale":"en","stem":true},
+            {"name":"popularity","type":"int32"}
+        ],
+        "default_sorting_field":"popularity",
+        "synonym_sets":["index"]
+    })"_json;
+    auto created = collectionManager.create_collection(schema);
+    ASSERT_TRUE(created.ok()) << created.error();
+    auto collection = created.get();
+    ASSERT_TRUE(collection->add(R"({"id":"shoe","title":"shoe","popularity":100})").ok());
+    ASSERT_TRUE(collection->add(R"({"id":"sneaker","title":"sneaker","popularity":1})").ok());
+    ASSERT_TRUE(manager.upsert_synonym_item("index", R"({
+        "id":"footwear","synonyms":["shoe","shoes","sneaker","running shoe"],"locale":"en"
+    })"_json).ok());
+    auto result = collection->search("shoe", {"title"}, "", {}, {}, {0}, 10, 1,
+                                     FREQUENCY, {false}, 0).get();
+    ASSERT_EQ(2, result["found"]);
+    ASSERT_EQ(2, result["hits"].size());
+    // Fork main keeps the shoes expansion, so the literal shoe retains its synonym score.
+    EXPECT_EQ("shoe", result["hits"][0]["document"]["id"]);
+    EXPECT_EQ("sneaker", result["hits"][1]["document"]["id"]);
+    collectionManager.drop_collection("exact_synonym_order");
+}
+
