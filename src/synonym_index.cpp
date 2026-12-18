@@ -211,7 +211,7 @@ bool SynonymIndex::synonym_reduction_across_sets(const std::vector<const Synonym
             return false;
         }
     }
-    if(use_stems && StemmerManager::get_instance().validate_language(locale)) {
+    if(use_stems && !results.empty() && StemmerManager::get_instance().validate_language(locale)) {
         // The original query already searches its stem. Keep one expansion per other stem sequence.
         auto stemmer = StemmerManager::get_instance().get_stemmer(locale);
         std::set<std::vector<std::string>> emitted{*stemmed_tokens};
