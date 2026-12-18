@@ -64,6 +64,103 @@ protected:
     }
 };
 
+TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsMatchInflectionsOnlyOnStemmedFields) {
+    auto schema = R"({
+        "name": "stem_synonyms",
+        "fields": [
+            {"name": "title", "type": "string", "locale": "sv", "stem": true},
+            {"name": "title_raw", "type": "string", "locale": "sv"}
+        ],
+        "synonym_sets": ["index"]
+    })"_json;
+    auto created = collectionManager.create_collection(schema);
+    ASSERT_TRUE(created.ok()) << created.error();
+    auto collection = created.get();
+    for(const auto& id : {"towel-red", "towel-blue"}) {
+        nlohmann::json document = {{"id", id}, {"title", "strandhandduk"}, {"title_raw", "strandhandduk"}};
+        ASSERT_TRUE(collection->add(document.dump()).ok());
+    }
+    ASSERT_TRUE(collection->add(R"({"id":"square","title":"näsduk","title_raw":"näsduk"})").ok());
+    auto search = [&](const std::string& query, const std::string& field_name) {
+        return collection->search(query, {field_name}, "", {}, {}, {0}, 10, 1, FREQUENCY, {false}, 0).get();
+    };
+    EXPECT_EQ(0, search("handduk", "title")["found"]);
+    ASSERT_TRUE(manager.upsert_synonym_item("index", R"({
+        "id":"towel", "root":"handduk", "synonyms":["strandhandduk"], "locale":"sv"
+    })"_json).ok());
+    for(const auto& query : {"handduk", "handdukar"}) {
+        auto result = search(query, "title");
+        ASSERT_EQ(2, result["found"]) << query;
+        for(const auto& hit : result["hits"]) {
+            EXPECT_NE("square", hit["document"]["id"]);
+        }
+    }
+    EXPECT_EQ(2, search("handduk", "title_raw")["found"]);
+    EXPECT_EQ(0, search("handdukar", "title_raw")["found"]);
+    collectionManager.drop_collection("stem_synonyms");
+}
+
+TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsKeepDirectionLocaleAndExactMatches) {
+    SynonymIndex index(store, "stem-direction");
+    auto add = [&](const nlohmann::json& value) {
+        synonym_t synonym;
+        ASSERT_TRUE(synonym_t::parse(value, synonym).ok());
+        ASSERT_TRUE(index.add_synonym(synonym).ok());
+    };
+    auto reduce = [&](const std::vector<std::string>& words, const std::string& locale, bool use_stems = true) {
+        auto stemmer = StemmerManager::get_instance().get_stemmer(locale);
+        auto stems = words;
+        for(auto& token : stems) {
+            token = stemmer->stem(token);
+        }
+        std::vector<std::vector<std::string>> result;
+        EXPECT_TRUE(index.synonym_reduction(words, locale, result, false, 0, 0, UINT64_MAX,
+                                            use_stems ? &stems : nullptr));
+        return result;
+    };
+    add(R"({"id":"shoe","root":"running shoe","synonyms":["trainer"],"locale":"en"})"_json);
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"trainer"}}), reduce({"running", "shoes"}, "en"));
+    EXPECT_TRUE(reduce({"running", "shoes"}, "en", false).empty());
+    EXPECT_TRUE(reduce({"running", "shoes"}, "sv").empty());
+    EXPECT_TRUE(reduce({"trainers"}, "en").empty());
+    add(R"({"id":"exact-brand","root":"running shoes","synonyms":["brand model"],"locale":"en"})"_json);
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"brand", "model"}}), reduce({"running", "shoes"}, "en"));
+    add(R"({"id":"model","root":"x100","synonyms":["device"],"locale":"en"})"_json);
+    EXPECT_TRUE(reduce({"x100s"}, "en").empty());
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"device"}}), reduce({"x100"}, "en"));
+    add(R"({"id":"multi","synonyms":["car","vehicle"],"locale":"en"})"_json);
+    auto expanded = reduce({"cars"}, "en");
+    EXPECT_NE(expanded.end(), std::find(expanded.begin(), expanded.end(), std::vector<std::string>{"vehicle"}));
+}
+
+TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsRejectCollisionsAndRefreshAfterChanges) {
+    SynonymIndex index(store, "stem-collision");
+    auto add = [&](const nlohmann::json& value) {
+        synonym_t synonym;
+        ASSERT_TRUE(synonym_t::parse(value, synonym).ok());
+        ASSERT_TRUE(index.add_synonym(synonym).ok());
+    };
+    auto reduce = [&](const std::string& word) {
+        auto stemmer = StemmerManager::get_instance().get_stemmer("en");
+        const std::vector<std::string> stems{stemmer->stem(word)};
+        std::vector<std::vector<std::string>> result;
+        EXPECT_TRUE(index.synonym_reduction({word}, "en", result, false, 0, 0, UINT64_MAX, &stems));
+        return result;
+    };
+    add(R"({"id":"exercise","root":"runs","synonyms":["jog"],"locale":"en"})"_json);
+    add(R"({"id":"machine","root":"running","synonyms":["operate"],"locale":"en"})"_json);
+    EXPECT_TRUE(reduce("run").empty());
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"jog"}}), reduce("runs"));
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"operate"}}), reduce("running"));
+    ASSERT_TRUE(index.remove_synonym("machine").ok());
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"jog"}}), reduce("run"));
+    add(R"({"id":"exercise","root":"walks","synonyms":["stroll"],"locale":"en"})"_json);
+    EXPECT_TRUE(reduce("run").empty());
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"stroll"}}), reduce("walking"));
+    ASSERT_TRUE(index.remove_synonym("exercise").ok());
+    EXPECT_TRUE(reduce("walking").empty());
+}
+
 TEST_F(CollectionSynonymsTest, SynonymReductionOnLongQueryKeepsCappedExpansions) {
     // Paris P1: the old 1500-token DP took about 7 GiB; shared suffixes keep this linear.
     for(char synonym_letter = 'a'; synonym_letter <= 'i'; ++synonym_letter) {

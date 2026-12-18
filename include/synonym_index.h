@@ -1,6 +1,8 @@
 #pragma once
 
 #include <set>
+#include <map>
+#include <memory>
 #include "sparsepp.h"
 #include "json.hpp"
 #include "string_utils.h"
@@ -49,6 +51,7 @@ struct synonym_match_t {
     std::string synonym_id;
     size_t start_index;
     size_t end_index;
+    bool stemmed = false;
 };
 
 struct synonym_node_t {
@@ -128,7 +131,13 @@ private:
     uint32_t synonym_index = 0;
     std::map<uint32_t, synonym_t> synonym_definitions;
     synonym_node_t synonym_trie_root;
+    std::map<std::string, std::unique_ptr<synonym_node_t>> stemmed_tries;
+    std::map<std::string, synonym_t> stemmed_definitions;
+    std::map<std::pair<std::string, std::vector<std::string>>, std::set<std::string>> stemmed_key_ids;
     std::string name;
+
+    void add_stemmed_synonym(const synonym_t& synonym);
+    void remove_stemmed_synonym(const std::string& id);
 public:
 
     static constexpr const char* COLLECTION_SYNONYM_PREFIX = "$NCY";
@@ -160,7 +169,8 @@ public:
                            std::vector<std::vector<std::string>>& results,
                            bool synonym_prefix, uint32_t synonym_num_typos,
                            uint64_t deadline_begin_us = 0,
-                           uint64_t deadline_budget_us = UINT64_MAX) const;
+                           uint64_t deadline_budget_us = UINT64_MAX,
+                           const std::vector<std::string>* stemmed_tokens = nullptr) const;
 
     Option<std::map<uint32_t, synonym_t*>> get_synonyms(uint32_t limit=0, uint32_t offset=0);
 
@@ -180,6 +190,9 @@ public:
         swap(first.synonym_index, second.synonym_index);
         swap(first.synonym_definitions, second.synonym_definitions);
         swap(first.synonym_trie_root, second.synonym_trie_root);
+        swap(first.stemmed_tries, second.stemmed_tries);
+        swap(first.stemmed_definitions, second.stemmed_definitions);
+        swap(first.stemmed_key_ids, second.stemmed_key_ids);
         swap(first.name, second.name);
     }
 };

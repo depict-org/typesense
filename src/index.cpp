@@ -3966,6 +3966,14 @@ Option<bool> Index::search(std::vector<query_tokens_t>& field_query_tokens, cons
 
         auto search_field_it = search_schema.find(the_fields[0].name);
         const bool found_search_field = (search_field_it != search_schema.end());
+        const bool do_stemming = found_search_field && search_field_it->stem;
+        std::vector<std::string> synonym_stem_tokens;
+        // Reuse the field's built-in tokens. Custom dictionaries keep their existing lookup.
+        if(enable_synonyms && do_stemming && search_field_it->stem_dictionary.empty()) {
+            for(const auto& token : field_query_tokens[0].q_include_tokens) {
+                synonym_stem_tokens.push_back(token.value);
+            }
+        }
 
         if(enable_synonyms && found_search_field) {
             for(const auto& synonym_index_name : synonym_sets) {
@@ -3975,7 +3983,8 @@ Option<bool> Index::search(std::vector<query_tokens_t>& field_query_tokens, cons
                 }
                 if(!synonym_index_op.get()->synonym_reduction(q_include_tokens, search_field_it->locale,
                                              field_query_tokens[0].q_synonyms,
-                                             synonym_prefix, synonym_num_typos, search_begin_us, search_stop_us)) {
+                                             synonym_prefix, synonym_num_typos, search_begin_us, search_stop_us,
+                                             synonym_stem_tokens.empty() ? nullptr : &synonym_stem_tokens)) {
                     search_cutoff = true;
                     break;
                 }
@@ -3986,7 +3995,6 @@ Option<bool> Index::search(std::vector<query_tokens_t>& field_query_tokens, cons
             syn_orig_num_tokens = field_query_tokens[0].q_include_tokens.size();
         }
 
-        const bool do_stemming = found_search_field && search_field_it->stem;
         for(const auto& q_syn_vec: field_query_tokens[0].q_synonyms) {
             std::vector<token_t> q_pos_syn;
             for(size_t j=0; j < q_syn_vec.size(); j++) {
