@@ -133,7 +133,12 @@ private:
     std::map<uint32_t, synonym_t> synonym_definitions;
     synonym_node_t synonym_trie_root;
     std::map<std::string, std::unique_ptr<synonym_node_t>> stemmed_tries;
-    std::map<std::string, synonym_t> stemmed_definitions;
+    struct stemmed_synonym_t {
+        synonym_t lookup;
+        // Keep one key per original phrase, including phrases excluded from the lookup trie.
+        std::vector<std::vector<std::string>> phrase_keys;
+    };
+    std::map<std::string, stemmed_synonym_t> stemmed_definitions;
     std::map<std::pair<std::string, std::vector<std::string>>, std::set<std::string>> stemmed_key_ids;
     std::string name;
 
