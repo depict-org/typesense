@@ -18,11 +18,12 @@
 HttpServer::HttpServer(const std::string & version, const std::string & listen_address,
                        uint32_t listen_port, const std::string & ssl_cert_path, const std::string & ssl_cert_key_path,
                        const uint64_t ssl_refresh_interval_ms, bool cors_enabled,
-                       const std::set<std::string>& cors_domains, ThreadPool* thread_pool):
+                       const std::set<std::string>& cors_domains, ThreadPool* thread_pool, ThreadPool* export_thread_pool):
         SSL_REFRESH_INTERVAL_MS(ssl_refresh_interval_ms),
         exit_loop(false), version(version), listen_address(listen_address), listen_port(listen_port),
         ssl_cert_path(ssl_cert_path), ssl_cert_key_path(ssl_cert_key_path),
-        cors_enabled(cors_enabled), cors_domains(cors_domains), thread_pool(thread_pool) {
+        cors_enabled(cors_enabled), cors_domains(cors_domains), thread_pool(thread_pool),
+        export_thread_pool(export_thread_pool) {
     accept_ctx = new h2o_accept_ctx_t();
     h2o_config_init(&config);
     hostconf = h2o_config_register_host(&config, h2o_iovec_init(H2O_STRLIT("default")), 65535);
@@ -840,7 +841,7 @@ int HttpServer::process_request(const std::shared_ptr<http_req>& request, const 
     auto message_dispatcher = handler->http_server->get_message_dispatcher();
 
     auto thread_pool = use_meta_thread_pool ? handler->http_server->get_meta_thread_pool() :
-                       handler->http_server->get_thread_pool();
+                       handler->http_server->pool_for(rpath);
 
     // LOG(INFO) << "Before enqueue res: " << response
     thread_pool->log_exhaustion();
@@ -886,7 +887,7 @@ void HttpServer::on_deferred_process_request(h2o_timer_t *entry) {
 
     if(found_rpath) {
         // must be called on a separate thread so as not to block http thread
-        server->thread_pool->enqueue([found_rpath, request, response]() {
+        server->pool_for(found_rpath)->enqueue([found_rpath, request, response]() {
             //LOG(INFO) << "Sleeping for 5s req count " << deferred_req_res->req.use_count();
             //std::this_thread::sleep_for(std::chrono::seconds(5));
             //LOG(INFO) << "on_deferred_process_request, calling handler, req use count " << request.use_count();
@@ -1206,8 +1207,8 @@ bool HttpServer::reset_peers() {
     return replication_state->reset_peers();
 }
 
-ThreadPool* HttpServer::get_thread_pool() const {
-    return thread_pool;
+ThreadPool* HttpServer::pool_for(const route_path* rpath) const {
+    return rpath->handler == get_export_documents ? export_thread_pool : thread_pool;
 }
 
 bool HttpServer::initialize_ssl_ctx(const char *cert_file, const char *key_file, h2o_accept_ctx_t* accept_ctx) {

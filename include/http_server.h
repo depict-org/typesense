@@ -165,6 +165,8 @@ private:
 
     ThreadPool* thread_pool;
 
+    ThreadPool* export_thread_pool;
+
     ThreadPool* meta_thread_pool;
 
     bool (*auth_handler)(std::map<std::string, std::string>& params,
@@ -206,6 +208,8 @@ private:
 
     static void handle_gzip(const std::shared_ptr<http_req>& request);
 
+    ThreadPool* pool_for(const route_path* rpath) const;
+
 public:
     HttpServer(const std::string & version,
                const std::string & listen_address, uint32_t listen_port,
@@ -213,7 +217,7 @@ public:
                const std::string & ssl_cert_key_path,
                const uint64_t ssl_refresh_interval_ms,
                bool cors_enabled, const std::set<std::string>& cors_domains,
-               ThreadPool* thread_pool);
+               ThreadPool* thread_pool, ThreadPool* export_thread_pool);
 
     ~HttpServer();
 
@@ -280,8 +284,6 @@ public:
     static bool on_deferred_processing_message(void *data);
 
     std::string get_version();
-
-    ThreadPool* get_thread_pool() const;
 
     ThreadPool* get_meta_thread_pool() const;
 
