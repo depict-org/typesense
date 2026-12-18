@@ -1,6 +1,97 @@
 #include "synonym_index.h"
 #include "posting.h"
+#include "stemmer_manager.h"
 #include <chrono>
+
+namespace {
+bool stem_key_allowed(const std::vector<std::string>& phrase) {
+    return !phrase.empty() && std::all_of(phrase.begin(), phrase.end(), [](const auto& token) {
+        return !token.empty() && std::none_of(token.begin(), token.end(), [](unsigned char c) {
+            return c >= '0' && c <= '9';
+        });
+    });
+}
+
+std::vector<std::vector<std::string>> synonym_keys(const synonym_t& synonym) {
+    return synonym.root.empty() ? synonym.synonyms : std::vector<std::vector<std::string>>{synonym.root};
+}
+}
+
+// Build lookup keys when a synonym loads or changes. Do not scan definitions during a search.
+void SynonymIndex::add_stemmed_synonym(const synonym_t& synonym) {
+    auto& manager = StemmerManager::get_instance();
+    if(!manager.validate_language(synonym.locale)) {
+        return;
+    }
+    auto stemmer = manager.get_stemmer(synonym.locale);
+    synonym_t normalized;
+    normalized.id = synonym.id;
+    normalized.locale = synonym.locale;
+    auto stem = [&](std::vector<std::string> phrase) {
+        for(auto& token : phrase) {
+            token = stemmer->stem(token);
+        }
+        return phrase;
+    };
+    if(!synonym.root.empty() && !stem_key_allowed(synonym.root)) {
+        return;
+    }
+    std::vector<std::vector<std::string>> phrase_keys;
+    phrase_keys.reserve(synonym.synonyms.size());
+    for(const auto& phrase : synonym.synonyms) {
+        phrase_keys.push_back(stem(phrase));
+    }
+    if(!synonym.root.empty()) {
+        // Trie insertion and removal use raw_root to identify a one-way rule.
+        normalized.raw_root = synonym.raw_root;
+        normalized.root = stem(synonym.root);
+        normalized.synonyms.clear();
+    } else {
+        normalized.synonyms.clear();
+        for(size_t phrase_index = 0; phrase_index < synonym.synonyms.size(); ++phrase_index) {
+            if(stem_key_allowed(synonym.synonyms[phrase_index]) &&
+               stem_key_allowed(phrase_keys[phrase_index])) {
+                normalized.synonyms.push_back(phrase_keys[phrase_index]);
+            }
+        }
+    }
+    auto keys = synonym_keys(normalized);
+    if(keys.empty() || std::any_of(keys.begin(), keys.end(), [](const auto& key) {
+        return !stem_key_allowed(key);
+    })) {
+        return;
+    }
+    auto& trie = stemmed_tries[synonym.locale];
+    if(!trie) {
+        trie = std::make_unique<synonym_node_t>();
+    }
+    trie->add(normalized);
+    for(const auto& key : keys) {
+        stemmed_key_ids[{synonym.locale, key}].insert(synonym.id);
+    }
+    stemmed_definitions[synonym.id] = {std::move(normalized), std::move(phrase_keys)};
+}
+
+void SynonymIndex::remove_stemmed_synonym(const std::string& id) {
+    auto found = stemmed_definitions.find(id);
+    if(found == stemmed_definitions.end()) {
+        return;
+    }
+    const auto& synonym = found->second.lookup;
+    auto& trie = stemmed_tries.at(synonym.locale);
+    trie->remove(synonym);
+    trie->cleanup();
+    for(const auto& key : synonym_keys(synonym)) {
+        auto owners = stemmed_key_ids.find({synonym.locale, key});
+        if(owners != stemmed_key_ids.end()) {
+            owners->second.erase(id);
+            if(owners->second.empty()) {
+                stemmed_key_ids.erase(owners);
+            }
+        }
+    }
+    stemmed_definitions.erase(found);
+}
 
 
 bool SynonymIndex::synonym_reduction(const std::vector<std::string>& tokens,
@@ -9,12 +100,129 @@ bool SynonymIndex::synonym_reduction(const std::vector<std::string>& tokens,
                                      bool synonym_prefix,
                                      uint32_t synonym_num_typos,
                                      uint64_t deadline_begin_us,
-                                     uint64_t deadline_budget_us) const {
-    std::shared_lock lock(mutex);
-    if (synonym_definitions.empty()) {
+                                     uint64_t deadline_budget_us,
+                                     const std::vector<std::string>* stemmed_tokens) const {
+    return synonym_reduction_across_sets({this}, tokens, locale, results, synonym_prefix,
+                                         synonym_num_typos, deadline_begin_us, deadline_budget_us,
+                                         stemmed_tokens);
+}
+
+bool SynonymIndex::synonym_reduction_across_sets(const std::vector<const SynonymIndex*>& indexes,
+                                     const std::vector<std::string>& tokens, const std::string& locale,
+                                     std::vector<std::vector<std::string>>& results,
+                                     bool synonym_prefix, uint32_t synonym_num_typos,
+                                     uint64_t deadline_begin_us, uint64_t deadline_budget_us,
+                                     const std::vector<std::string>* stemmed_tokens) {
+    if(indexes.empty()) {
         return true;
     }
+    // Lock in one order, even when collections list their sets in different orders.
+    const std::set<const SynonymIndex*> unique_indexes(indexes.begin(), indexes.end());
+    std::vector<std::shared_lock<std::shared_mutex>> locks;
+    for(const auto* index : unique_indexes) {
+        locks.emplace_back(index->mutex);
+    }
+    auto expired = [&]() {
+        const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        return uint64_t(now_us) - deadline_begin_us > deadline_budget_us;
+    };
+    struct selected_matches_t {
+        const SynonymIndex* index;
+        std::vector<std::vector<synonym_match_t>> matches;
+    };
+    std::vector<selected_matches_t> selected;
+    std::set<const SynonymIndex*> seen;
+    const bool use_stems = stemmed_tokens && stemmed_tokens->size() == tokens.size();
+    std::vector<bool> existing_match(use_stems ? tokens.size() : 0, false);
+    for(const auto* index : indexes) {
+        if(!seen.insert(index).second || index->synonym_definitions.empty()) {
+            continue;
+        }
+        selected.push_back({index, std::vector<std::vector<synonym_match_t>>(tokens.size())});
+        auto& matches = selected.back().matches;
+        for(size_t start = 0; start < tokens.size(); ++start) {
+            if(expired()) {
+                return false;
+            }
+            index->synonym_trie_root.get_synonyms(tokens, matches[start], synonym_num_typos,
+                                                  start, synonym_prefix);
+            if(use_stems && !existing_match[start]) {
+                existing_match[start] = std::any_of(matches[start].begin(), matches[start].end(),
+                    [&](const auto& match) {
+                        const auto id = index->synonym_ids_index_map.find(match.synonym_id);
+                        if(id == index->synonym_ids_index_map.end()) {
+                            return false;
+                        }
+                        const auto found = index->synonym_definitions.find(id->second);
+                        if(found == index->synonym_definitions.end()) {
+                            return false;
+                        }
+                        const auto& definition = found->second;
+                        return definition.locale == locale && (definition.root.empty() ||
+                            (definition.root.size() == match.end_index - match.start_index &&
+                             std::equal(definition.root.begin(), definition.root.end(),
+                                        tokens.begin() + match.start_index)));
+                    });
+            }
+        }
+    }
+    // Count owners across the selected sets. An ID is unique only inside its own set.
+    std::map<std::vector<std::string>, size_t> owner_counts;
+    for(auto& entry : selected) {
+        const auto* index = entry.index;
+        const auto trie = use_stems ? index->stemmed_tries.find(locale) : index->stemmed_tries.end();
+        if(trie != index->stemmed_tries.end()) {
+            for(size_t start = 0; start < tokens.size(); ++start) {
+                if(expired()) {
+                    return false;
+                }
+                if(existing_match[start]) {
+                    continue;
+                }
+                std::vector<synonym_match_t> matches;
+                trie->second->get_synonyms(*stemmed_tokens, matches, 0, start, false);
+                for(auto& match : matches) {
+                    std::vector<std::string> raw(tokens.begin() + match.start_index,
+                                                 tokens.begin() + match.end_index);
+                    if(!stem_key_allowed(raw)) {
+                        continue;
+                    }
+                    std::vector<std::string> key(stemmed_tokens->begin() + match.start_index,
+                                                 stemmed_tokens->begin() + match.end_index);
+                    auto count = owner_counts.find(key);
+                    if(count == owner_counts.end()) {
+                        size_t owners = 0;
+                        for(const auto& candidate : selected) {
+                            const auto found = candidate.index->stemmed_key_ids.find({locale, key});
+                            if(found != candidate.index->stemmed_key_ids.end()) {
+                                owners += found->second.size();
+                            }
+                        }
+                        count = owner_counts.emplace(std::move(key), owners).first;
+                    }
+                    if(count->second == 1) {
+                        match.stemmed = true;
+                        entry.matches[start].push_back(std::move(match));
+                    }
+                }
+            }
+        }
+        // Keep each set's expansion order and cap. Do not combine rules from separate sets.
+        if(!index->expand_synonyms_locked(tokens, locale, results, entry.matches,
+                                          deadline_begin_us, deadline_budget_us, stemmed_tokens)) {
+            return false;
+        }
+    }
+    return true;
+}
 
+bool SynonymIndex::expand_synonyms_locked(const std::vector<std::string>& tokens,
+                                     const std::string& locale,
+                                     std::vector<std::vector<std::string>>& results,
+                                     const std::vector<std::vector<synonym_match_t>>& synonym_matches,
+                                     uint64_t deadline_begin_us, uint64_t deadline_budget_us,
+                                     const std::vector<std::string>* stemmed_tokens) const {
     auto expired = [&]() {
         const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -54,14 +262,6 @@ bool SynonymIndex::synonym_reduction(const std::vector<std::string>& tokens,
     };
     using expansion_cell_t = std::set<uint32_t, decltype(expansion_less)>;
     std::vector<expansion_cell_t> cells(tokens.size() + 1, expansion_cell_t(expansion_less));
-    std::vector<std::vector<synonym_match_t>> synonym_matches(tokens.size());
-    for(std::size_t i = 0; i < tokens.size(); ++i) {
-        if(expired()) {
-            return false;
-        }
-        synonym_trie_root.get_synonyms(tokens, synonym_matches[i], synonym_num_typos, i, synonym_prefix);
-    }
-
     cells[tokens.size()].insert(END);
     for(std::size_t i = tokens.size(); i-- > 0;) {
         if(expired()) {
@@ -101,16 +301,36 @@ bool SynonymIndex::synonym_reduction(const std::vector<std::string>& tokens,
             if(def.locale != locale) {
                 continue;
             }
-            if(!def.root.empty() &&
-               (def.root.size() != sm.end_index - sm.start_index ||
-                !std::equal(def.root.begin(), def.root.end(), tokens.begin() + sm.start_index))) {
+            const auto* root = &def.root;
+            const stemmed_synonym_t* stemmed_definition = nullptr;
+            if(sm.stemmed) {
+                const auto found = stemmed_definitions.find(sm.synonym_id);
+                if(found == stemmed_definitions.end() || !stemmed_tokens) {
+                    continue;
+                }
+                stemmed_definition = &found->second;
+                root = &stemmed_definition->lookup.root;
+            }
+            const auto& matched_tokens = sm.stemmed ? *stemmed_tokens : tokens;
+            if(!root->empty() &&
+               (root->size() != sm.end_index - sm.start_index ||
+                !std::equal(root->begin(), root->end(), matched_tokens.begin() + sm.start_index))) {
                 continue;
             }
             for(const auto suffix : cells[sm.end_index]) {
-                for(const auto& phrase : def.synonyms) {
+                for(size_t phrase_index = 0; phrase_index < def.synonyms.size(); ++phrase_index) {
                     if(cell.size() == kMaxExpansionsPerCell) {
                         break;
                     }
+                    if(stemmed_definition) {
+                        const auto& key = stemmed_definition->phrase_keys[phrase_index];
+                        // Only a stem match skips its equivalent phrase. Keep raw expansions unchanged.
+                        if(key.size() == sm.end_index - sm.start_index &&
+                           std::equal(key.begin(), key.end(), matched_tokens.begin() + sm.start_index)) {
+                            continue;
+                        }
+                    }
+                    const auto& phrase = def.synonyms[phrase_index];
                     insert(phrase, suffix);
                 }
                 if(cell.size() == kMaxExpansionsPerCell) {
@@ -172,6 +392,9 @@ Option<bool> SynonymIndex::add_synonym(const synonym_t& synonym,
 
     ++synonym_index;
 
+    synonym_trie_root.add(synonym);
+    add_stemmed_synonym(synonym);
+
     write_lock.unlock();
 
     if(write_to_store) {
@@ -180,8 +403,6 @@ Option<bool> SynonymIndex::add_synonym(const synonym_t& synonym,
             return Option<bool>(500, "Error while storing the synonym on disk.");
         }
     }
-
-    synonym_trie_root.add(synonym);
 
     return Option<bool>(true);
 }
@@ -223,6 +444,7 @@ Option<bool> SynonymIndex::remove_synonym(const std::string &id) {
         synonym_ids_index_map.erase(id);
         synonym_trie_root.remove(synonym);
         synonym_trie_root.cleanup();
+        remove_stemmed_synonym(id);
         synonym_definitions.erase(index);
 
         return Option<bool>(true);
