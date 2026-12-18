@@ -3976,18 +3976,20 @@ Option<bool> Index::search(std::vector<query_tokens_t>& field_query_tokens, cons
         }
 
         if(enable_synonyms && found_search_field) {
+            std::vector<const SynonymIndex*> selected_synonym_indexes;
             for(const auto& synonym_index_name : synonym_sets) {
                 auto synonym_index_op = SynonymIndexManager::get_instance().get_synonym_index(synonym_index_name);
                 if(!synonym_index_op.ok()) {
                     return Option<bool>(400, "Could not find synonym index `" + synonym_index_name + "`");
                 }
-                if(!synonym_index_op.get()->synonym_reduction(q_include_tokens, search_field_it->locale,
-                                             field_query_tokens[0].q_synonyms,
-                                             synonym_prefix, synonym_num_typos, search_begin_us, search_stop_us,
-                                             synonym_stem_tokens.empty() ? nullptr : &synonym_stem_tokens)) {
-                    search_cutoff = true;
-                    break;
-                }
+                selected_synonym_indexes.push_back(synonym_index_op.get());
+            }
+            if(!SynonymIndex::synonym_reduction_across_sets(selected_synonym_indexes,
+                                         q_include_tokens, search_field_it->locale,
+                                         field_query_tokens[0].q_synonyms,
+                                         synonym_prefix, synonym_num_typos, search_begin_us, search_stop_us,
+                                         synonym_stem_tokens.empty() ? nullptr : &synonym_stem_tokens)) {
+                search_cutoff = true;
             }
         }
 

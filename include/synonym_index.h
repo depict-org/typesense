@@ -138,6 +138,11 @@ private:
 
     void add_stemmed_synonym(const synonym_t& synonym);
     void remove_stemmed_synonym(const std::string& id);
+    bool expand_synonyms_locked(const std::vector<std::string>& tokens, const std::string& locale,
+                                std::vector<std::vector<std::string>>& results,
+                                const std::vector<std::vector<synonym_match_t>>& matches,
+                                uint64_t deadline_begin_us, uint64_t deadline_budget_us,
+                                const std::vector<std::string>* stemmed_tokens) const;
 public:
 
     static constexpr const char* COLLECTION_SYNONYM_PREFIX = "$NCY";
@@ -171,6 +176,13 @@ public:
                            uint64_t deadline_begin_us = 0,
                            uint64_t deadline_budget_us = UINT64_MAX,
                            const std::vector<std::string>* stemmed_tokens = nullptr) const;
+
+    static bool synonym_reduction_across_sets(const std::vector<const SynonymIndex*>& indexes,
+                           const std::vector<std::string>& tokens, const std::string& locale,
+                           std::vector<std::vector<std::string>>& results,
+                           bool synonym_prefix, uint32_t synonym_num_typos,
+                           uint64_t deadline_begin_us, uint64_t deadline_budget_us,
+                           const std::vector<std::string>* stemmed_tokens);
 
     Option<std::map<uint32_t, synonym_t*>> get_synonyms(uint32_t limit=0, uint32_t offset=0);
 

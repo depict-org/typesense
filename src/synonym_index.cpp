@@ -24,7 +24,9 @@ void SynonymIndex::add_stemmed_synonym(const synonym_t& synonym) {
         return;
     }
     auto stemmer = manager.get_stemmer(synonym.locale);
-    synonym_t normalized = synonym;
+    synonym_t normalized;
+    normalized.id = synonym.id;
+    normalized.locale = synonym.locale;
     auto stem = [&](std::vector<std::string> phrase) {
         for(auto& token : phrase) {
             token = stemmer->stem(token);
@@ -95,11 +97,120 @@ bool SynonymIndex::synonym_reduction(const std::vector<std::string>& tokens,
                                      uint64_t deadline_begin_us,
                                      uint64_t deadline_budget_us,
                                      const std::vector<std::string>* stemmed_tokens) const {
-    std::shared_lock lock(mutex);
-    if (synonym_definitions.empty()) {
+    return synonym_reduction_across_sets({this}, tokens, locale, results, synonym_prefix,
+                                         synonym_num_typos, deadline_begin_us, deadline_budget_us,
+                                         stemmed_tokens);
+}
+
+bool SynonymIndex::synonym_reduction_across_sets(const std::vector<const SynonymIndex*>& indexes,
+                                     const std::vector<std::string>& tokens, const std::string& locale,
+                                     std::vector<std::vector<std::string>>& results,
+                                     bool synonym_prefix, uint32_t synonym_num_typos,
+                                     uint64_t deadline_begin_us, uint64_t deadline_budget_us,
+                                     const std::vector<std::string>* stemmed_tokens) {
+    if(indexes.empty()) {
         return true;
     }
+    // Lock in one order, even when collections list their sets in different orders.
+    const std::set<const SynonymIndex*> unique_indexes(indexes.begin(), indexes.end());
+    std::vector<std::shared_lock<std::shared_mutex>> locks;
+    for(const auto* index : unique_indexes) {
+        locks.emplace_back(index->mutex);
+    }
+    auto expired = [&]() {
+        const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        return uint64_t(now_us) - deadline_begin_us > deadline_budget_us;
+    };
+    struct selected_matches_t {
+        const SynonymIndex* index;
+        std::vector<std::vector<synonym_match_t>> matches;
+    };
+    std::vector<selected_matches_t> selected;
+    std::set<const SynonymIndex*> seen;
+    const bool use_stems = stemmed_tokens && stemmed_tokens->size() == tokens.size();
+    std::vector<bool> existing_match(use_stems ? tokens.size() : 0, false);
+    for(const auto* index : indexes) {
+        if(!seen.insert(index).second || index->synonym_definitions.empty()) {
+            continue;
+        }
+        selected.push_back({index, std::vector<std::vector<synonym_match_t>>(tokens.size())});
+        auto& matches = selected.back().matches;
+        for(size_t start = 0; start < tokens.size(); ++start) {
+            if(expired()) {
+                return false;
+            }
+            index->synonym_trie_root.get_synonyms(tokens, matches[start], synonym_num_typos,
+                                                  start, synonym_prefix);
+            if(use_stems && !existing_match[start]) {
+                existing_match[start] = std::any_of(matches[start].begin(), matches[start].end(),
+                    [&](const auto& match) {
+                        const auto& definition = index->synonym_definitions.at(
+                            index->synonym_ids_index_map.at(match.synonym_id));
+                        return definition.locale == locale && (definition.root.empty() ||
+                            (definition.root.size() == match.end_index - match.start_index &&
+                             std::equal(definition.root.begin(), definition.root.end(),
+                                        tokens.begin() + match.start_index)));
+                    });
+            }
+        }
+    }
+    // Count owners across the selected sets. An ID is unique only inside its own set.
+    std::map<std::vector<std::string>, size_t> owner_counts;
+    for(auto& entry : selected) {
+        const auto* index = entry.index;
+        const auto trie = use_stems ? index->stemmed_tries.find(locale) : index->stemmed_tries.end();
+        if(trie != index->stemmed_tries.end()) {
+            for(size_t start = 0; start < tokens.size(); ++start) {
+                if(expired()) {
+                    return false;
+                }
+                if(existing_match[start]) {
+                    continue;
+                }
+                std::vector<synonym_match_t> matches;
+                trie->second->get_synonyms(*stemmed_tokens, matches, 0, start, false);
+                for(auto& match : matches) {
+                    std::vector<std::string> raw(tokens.begin() + match.start_index,
+                                                 tokens.begin() + match.end_index);
+                    if(!stem_key_allowed(raw)) {
+                        continue;
+                    }
+                    std::vector<std::string> key(stemmed_tokens->begin() + match.start_index,
+                                                 stemmed_tokens->begin() + match.end_index);
+                    auto count = owner_counts.find(key);
+                    if(count == owner_counts.end()) {
+                        size_t owners = 0;
+                        for(const auto& candidate : selected) {
+                            const auto found = candidate.index->stemmed_key_ids.find({locale, key});
+                            if(found != candidate.index->stemmed_key_ids.end()) {
+                                owners += found->second.size();
+                            }
+                        }
+                        count = owner_counts.emplace(std::move(key), owners).first;
+                    }
+                    if(count->second == 1) {
+                        match.stemmed = true;
+                        entry.matches[start].push_back(std::move(match));
+                    }
+                }
+            }
+        }
+        // Keep each set's expansion order and cap. Do not combine rules from separate sets.
+        if(!index->expand_synonyms_locked(tokens, locale, results, entry.matches,
+                                          deadline_begin_us, deadline_budget_us, stemmed_tokens)) {
+            return false;
+        }
+    }
+    return true;
+}
 
+bool SynonymIndex::expand_synonyms_locked(const std::vector<std::string>& tokens,
+                                     const std::string& locale,
+                                     std::vector<std::vector<std::string>>& results,
+                                     const std::vector<std::vector<synonym_match_t>>& synonym_matches,
+                                     uint64_t deadline_begin_us, uint64_t deadline_budget_us,
+                                     const std::vector<std::string>* stemmed_tokens) const {
     auto expired = [&]() {
         const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -139,43 +250,6 @@ bool SynonymIndex::synonym_reduction(const std::vector<std::string>& tokens,
     };
     using expansion_cell_t = std::set<uint32_t, decltype(expansion_less)>;
     std::vector<expansion_cell_t> cells(tokens.size() + 1, expansion_cell_t(expansion_less));
-    std::vector<std::vector<synonym_match_t>> synonym_matches(tokens.size());
-    const auto stemmed_trie = stemmed_tokens ? stemmed_tries.find(locale) : stemmed_tries.end();
-    const bool use_stems = stemmed_tokens && stemmed_tokens->size() == tokens.size() &&
-                          stemmed_trie != stemmed_tries.end();
-    for(std::size_t i = 0; i < tokens.size(); ++i) {
-        if(expired()) {
-            return false;
-        }
-        synonym_trie_root.get_synonyms(tokens, synonym_matches[i], synonym_num_typos, i, synonym_prefix);
-        const bool existing_match = !use_stems || std::any_of(synonym_matches[i].begin(), synonym_matches[i].end(),
-            [&](const auto& match) {
-                const auto& def = synonym_definitions.at(synonym_ids_index_map.at(match.synonym_id));
-                return def.locale == locale && (def.root.empty() ||
-                    (def.root.size() == match.end_index - match.start_index &&
-                     std::equal(def.root.begin(), def.root.end(), tokens.begin() + match.start_index)));
-            });
-        // Preserve the existing lookup. Use exact stem keys only when it has no eligible match.
-        if(use_stems && !existing_match) {
-            std::vector<synonym_match_t> matches;
-            stemmed_trie->second->get_synonyms(*stemmed_tokens, matches, 0, i, false);
-            for(auto& match : matches) {
-                std::vector<std::string> raw(tokens.begin() + match.start_index, tokens.begin() + match.end_index);
-                if(!stem_key_allowed(raw)) {
-                    continue;
-                }
-                std::vector<std::string> key(stemmed_tokens->begin() + match.start_index,
-                                             stemmed_tokens->begin() + match.end_index);
-                auto owners = stemmed_key_ids.find({locale, key});
-                if(owners == stemmed_key_ids.end() || owners->second.size() != 1) {
-                    continue;
-                }
-                match.stemmed = true;
-                synonym_matches[i].push_back(std::move(match));
-            }
-        }
-    }
-
     cells[tokens.size()].insert(END);
     for(std::size_t i = tokens.size(); i-- > 0;) {
         if(expired()) {
