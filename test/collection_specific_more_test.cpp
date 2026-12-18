@@ -100,10 +100,16 @@ TEST_F(CollectionSpecificMoreTest, PerFieldQueryTokensStemmedTitle) {
     auto created = collectionManager.create_collection(schema);
     ASSERT_TRUE(created.ok()) << created.error();
     ASSERT_TRUE(created.get()->add(R"({"id":"glasses","sku":"SLG123","title":"sunglasses"})").ok());
+    auto& synonym_manager = SynonymIndexManager::get_instance();
+    ASSERT_TRUE(synonym_manager.add_synonym_index("longer_synonym").ok());
+    ASSERT_TRUE(synonym_manager.upsert_synonym_item("longer_synonym",
+        R"({"id":"sunglasses","root":"sunglasses","synonyms":["sun glasses"]})"_json).ok());
+    ASSERT_TRUE(created.get()->set_synonym_sets({"longer_synonym"}).ok());
     auto results = search_exact_tokens("stemmed", "sunglasses", "sku,title");
 
     ASSERT_EQ(1, results["found"]);
     ASSERT_EQ("glasses", results["hits"][0]["document"]["id"]);
+    ASSERT_EQ(2, results["hits"][0]["text_match_info"]["tokens_matched"]);
 }
 
 TEST_F(CollectionSpecificMoreTest, PerFieldQueryTokensExtraPassCount) {

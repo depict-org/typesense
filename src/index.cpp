@@ -4068,7 +4068,8 @@ Option<bool> Index::search(std::vector<query_tokens_t>& field_query_tokens, cons
                 all_result_ids, all_result_ids_len, group_limit, group_by_fields, group_missing_values,
                 prioritize_exact_match, prioritize_token_position, prioritize_num_matching_fields,
                 field_query_hashes, token_order, field_prefixes, typo_tokens_threshold, exhaustive_search,
-                max_candidates, min_len_1typo, min_len_2typo, lead_tokens.size(), lead_tokens.size(),
+                max_candidates, min_len_1typo, min_len_2typo,
+                syn_orig_num_tokens == -1 ? int(lead_tokens.size()) : syn_orig_num_tokens, lead_tokens.size(),
                 true, false, sort_order, field_values, geopoint_indices, is_group_by_first_pass,
                 group_by_missing_value_ids, enable_typos_for_numerical_tokens, enable_typos_for_alpha_numerical_tokens);
             if(!field_search.ok()) {
