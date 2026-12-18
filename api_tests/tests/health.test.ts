@@ -12,7 +12,9 @@ const HealthResponse = z.object({
 });
 
 describe(`${Phases.NO_PHASE} health pool`, () => {
-  it("answers health and status while the search pool is occupied", async () => {
+  async function withSingleRequestWorker(
+    run: (request: (path: string, init?: RequestInit) => Promise<Response>, occupyWorker: () => Promise<void>) => Promise<void>,
+  ) {
     const port = 29708;
     const baseDir = mkdtempSync(join(Bun.env.TYPESENSE_DATA_DIR!, "health-pool-"));
     const manager = new TypesenseProcessManager(baseDir);
@@ -33,15 +35,7 @@ describe(`${Phases.NO_PHASE} health pool`, () => {
     });
     let proxy: Promise<number> | undefined;
 
-    try {
-      manager.cleanDataDirs();
-      await manager.startMultiNode([{
-        ...TypesenseProcessManager.multiNodeConfigs[0]!,
-        port,
-        peerPort: port - 1,
-        extraArgs: ["--thread-pool-size=1"],
-      }]);
-
+    async function occupyWorker() {
       // The local upstream releases the only main-pool worker in finally.
       proxy = request("/proxy", {
         method: "POST",
@@ -55,6 +49,29 @@ describe(`${Phases.NO_PHASE} health pool`, () => {
       await Promise.race([workerOccupied.promise, proxy.then(status => {
         throw new Error(`The main-pool worker did not reach the test upstream (proxy status ${status})`);
       })]);
+    }
+
+    try {
+      manager.cleanDataDirs();
+      await manager.startMultiNode([{
+        ...TypesenseProcessManager.multiNodeConfigs[0]!,
+        port,
+        peerPort: port - 1,
+        extraArgs: ["--thread-pool-size=1"],
+      }]);
+      await run(request, occupyWorker);
+    } finally {
+      releaseWorker.resolve();
+      await proxy;
+      upstream.stop(true);
+      await manager.shutdown();
+      rmSync(baseDir, { recursive: true, force: true });
+    }
+  }
+
+  it("answers health and status while the search pool is occupied", async () => {
+    await withSingleRequestWorker(async (request, occupyWorker) => {
+      await occupyWorker();
 
       const signal = AbortSignal.timeout(2000);
       const search = request("/multi_search", {
@@ -76,13 +93,44 @@ describe(`${Phases.NO_PHASE} health pool`, () => {
       if (health.status === "rejected") throw new Error("GET /health failed while the main worker was occupied", { cause: health.reason });
       expect(health.value.status).toBe(200);
       expect(health.value.body.ok).toBe(true);
-    } finally {
-      releaseWorker.resolve();
-      await proxy;
-      upstream.stop(true);
-      await manager.shutdown();
-      rmSync(baseDir, { recursive: true, force: true });
-    }
+    });
+  });
+
+  it("streams all export batches while the search pool is occupied", async () => {
+    // This test starts its own Typesense server with one request worker.
+    await withSingleRequestWorker(async (request, occupyWorker) => {
+      const collection = await request("/collections", {
+        method: "POST",
+        body: JSON.stringify({ name: "exports", fields: [{ name: "title", type: "string" }] }),
+      });
+      expect(collection.status).toBe(201);
+      const documentsPath = "/collections/exports/documents";
+      const ids = ["1", "2", "3"];
+      for (const id of ids) {
+        const document = await request(documentsPath, {
+          method: "POST",
+          body: JSON.stringify({ id, title: `Document ${id}` }),
+        });
+        expect(document.status).toBe(201);
+      }
+
+      await occupyWorker();
+      const exportStartedAt = performance.now();
+      const signal = AbortSignal.timeout(2000);
+      const [exportResult, searchResult] = await Promise.allSettled([
+        request(`${documentsPath}/export?batch_size=1`, { signal }).then(async response => ({
+          status: response.status,
+          body: await response.text(),
+          elapsedMs: performance.now() - exportStartedAt,
+        })),
+        request("/multi_search", { method: "POST", body: JSON.stringify({ searches: [] }), signal }),
+      ]);
+      expect(searchResult).toMatchObject({ status: "rejected", reason: { name: "TimeoutError" } });
+      if (exportResult.status === "rejected") throw exportResult.reason;
+      expect(exportResult.value.status).toBe(200);
+      expect(exportResult.value.elapsedMs).toBeLessThan(2000);
+      expect(exportResult.value.body.trimEnd().split("\n").map(line => JSON.parse(line).id).sort()).toEqual(ids);
+    });
   });
 });
 

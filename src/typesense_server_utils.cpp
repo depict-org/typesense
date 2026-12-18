@@ -551,6 +551,7 @@ int run_server(const Config & config, const std::string & version, void (*master
     LOG(INFO) << "Thread pool size: " << num_threads;
     ThreadPool app_thread_pool(num_threads);
     ThreadPool server_thread_pool(num_threads);
+    ThreadPool export_thread_pool(num_threads);
     ThreadPool replication_thread_pool(num_threads);
 
     // primary DB used for storing the documents: we will not use WAL since Raft provides that
@@ -596,7 +597,8 @@ int run_server(const Config & config, const std::string & version, void (*master
         config.get_ssl_refresh_interval_seconds() * 1000,
         config.get_enable_cors(),
         config.get_cors_domains(),
-        &server_thread_pool
+        &server_thread_pool,
+        &export_thread_pool
     );
 
     server->set_auth_handler(handle_authentication);
@@ -666,7 +668,7 @@ int run_server(const Config & config, const std::string & version, void (*master
     }
 
     std::thread raft_thread([&replication_state, &store, &config, &state_dir,
-                             &app_thread_pool, &server_thread_pool, &replication_thread_pool, batch_indexer]() {
+                             &app_thread_pool, &server_thread_pool, &export_thread_pool, &replication_thread_pool, batch_indexer]() {
 
         std::thread batch_indexing_thread([batch_indexer]() {
             batch_indexer->run();
@@ -723,6 +725,7 @@ int run_server(const Config & config, const std::string & version, void (*master
         LOG(INFO) << "Shutting down server_thread_pool";
 
         server_thread_pool.shutdown();
+        export_thread_pool.shutdown();
 
         LOG(INFO) << "Shutting down app_thread_pool.";
 
