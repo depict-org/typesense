@@ -3042,6 +3042,12 @@ Option<nlohmann::json> Collection::search(std::string query, const std::vector<s
     return search(args);
 }
 
+static void append_eval_sort_score(nlohmann::json& hit, const sort_by& sort_field, int64_t score) {
+    // Undo the ascending sort transformation and preserve all 64 bits for JSON clients.
+    const auto eval_score = sort_field.order == sort_field_const::asc ? -1 - score : score;
+    hit["eval_sort_scores"].push_back(std::to_string(eval_score));
+}
+
 Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
                                             eval_membership_cache_t* eval_cache) {
     auto lock = timed_shared_lock(mutex, "collection", name);
@@ -3122,6 +3128,7 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
     }
 
     // apply bucketing on text match score
+    std::unordered_map<const KV*, int64_t> text_match_buckets;
     int match_score_index = -1;
     for(size_t i = 0; i < sort_fields_std.size(); i++) {
         if(sort_fields_std[i].name == sort_field_const::text_match &&
@@ -3168,7 +3175,9 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
             auto const& diversity = search_params->diversity;
             const auto diversity_limit = std::min<size_t>(search_params->topster->size, diversity.limit);
             for(i = 0; i < max_kvs_bucketed; i++) {
-                auto& score = raw_result_kvs[i][0]->scores[raw_result_kvs[i][0]->match_score_index];
+                auto* kv = raw_result_kvs[i][0];
+                auto& score = kv->scores[kv->match_score_index];
+                text_match_buckets.emplace(kv, score);
                 if (!diversity.similarity_equation.empty() && bucket_score != score && i <= diversity_limit) {
                     // We will diversify the buckets independently.
                     bucket_indexes.emplace_back(bucket_start_index, i);
@@ -3176,7 +3185,7 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
                     bucket_start_index = i;
                 }
 
-                score = result_scores[raw_result_kvs[i][0]->key];
+                score = result_scores[kv->key];
             }
 
             bucket_indexes.emplace_back(bucket_start_index, max_kvs_bucketed);
@@ -3350,6 +3359,7 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
 
         nlohmann::json& hits_array = group_limit ? group_hits["hits"] : result["hits"];
         nlohmann::json group_key = nlohmann::json::array();
+        const bool group_curated = kv_group[0]->match_score_index == CURATED_RECORD_IDENTIFIER;
 
         for(const KV* field_order_kv: kv_group) {
             const std::string& seq_id_key = get_seq_id_key((uint32_t) field_order_kv->key);
@@ -3428,6 +3438,10 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
                 populate_text_match_info(wrapper_doc["text_match_info"],
                                         field_order_kv->text_match_score, match_type,
                                          field_query_tokens[0].q_include_tokens.size());
+                const auto bucket = text_match_buckets.find(field_order_kv);
+                if (bucket != text_match_buckets.end() && !group_curated) {
+                    wrapper_doc["text_match_info"]["bucket"] = bucket->second;
+                }
                 if(!vector_query.field_name.empty()) {
                     wrapper_doc["hybrid_search_info"] = nlohmann::json::object();
                     wrapper_doc["hybrid_search_info"]["rank_fusion_score"] = Index::int64_t_to_float(field_order_kv->scores[field_order_kv->match_score_index]);
@@ -3459,6 +3473,8 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
                 } else if(sort_field.name == sort_field_const::vector_query &&
                           !sort_field.vector_query.query.field_name.empty()) {
                     wrapper_doc["vector_distance"] = -Index::int64_t_to_float(field_order_kv->scores[sort_field_index]);
+                } else if(sort_field.name == sort_field_const::eval && !group_curated) {
+                    append_eval_sort_score(wrapper_doc, sort_field, field_order_kv->scores[sort_field_index]);
                 }
             }
 
@@ -4390,6 +4406,8 @@ Option<bool> Collection::do_union(const std::vector<uint32_t>& collection_ids,
                 } else if (sort_field.name == sort_field_const::vector_query &&
                            !sort_field.vector_query.query.field_name.empty()) {
                     wrapper_doc["vector_distance"] = -Index::int64_t_to_float(kv->scores[sort_field_index]);
+                } else if (sort_field.name == sort_field_const::eval && kv->match_score_index != CURATED_RECORD_IDENTIFIER) {
+                    append_eval_sort_score(wrapper_doc, sort_field, kv->scores[sort_field_index]);
                 }
             }
 

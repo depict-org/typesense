@@ -15,6 +15,7 @@ const SearchHit = z.object({
   highlight: z.record(z.any()).optional(),
   text_match: z.number().optional(),
   text_match_info: z.record(z.any()).optional(),
+  eval_sort_scores: z.array(z.string()).optional(),
   curated: z.boolean().optional(),
   hybrid_search_info: z.object({ rank_fusion_score: z.number().optional() }).optional(),
   vector_distance: z.number().optional(),
@@ -121,6 +122,63 @@ describe(Phases.SINGLE_FRESH, () => {
     const hitsArray = s.data?.hits ?? s.data?.grouped_hits?.flatMap((g) => g.hits) ?? [];
     expect(hitsArray.length).toBeGreaterThan(0);
     expect(hitsArray[0]?.document.company_name.toLowerCase()).toContain("stark");
+  });
+
+  it("reports the text-match bucket and eval scores used to sort hits", async () => {
+    const name = "hit_sort_values";
+    const collection = await fetchSingleNode("/collections", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        fields: [
+          { name: "company_name", type: "string" },
+          { name: "num_employees", type: "int32" },
+          { name: "country", type: "string", facet: true },
+        ],
+      }),
+    });
+    expect(collection.status).toBe(201);
+
+    const path = `/collections/${name}/documents`;
+    for (const [id, title, employees] of [
+      ["0", "mark", 3], ["1", "mark", 1], ["2", "marking", 4], ["3", "marking", 2],
+    ] as const) {
+      const document = await fetchSingleNode(path, {
+        method: "POST",
+        body: JSON.stringify({ id, company_name: title, num_employees: employees, country: id }),
+      });
+      expect(document.status).toBe(201);
+    }
+
+    async function search(q: string, sortBy: string) {
+      const res = await fetchSingleNode(
+        `${path}/search?q=${q}&query_by=company_name&num_typos=0&group_by=country&group_limit=1&sort_by=${encodeURIComponent(sortBy)}`,
+      );
+      expect(res.ok).toBe(true);
+      return SearchResponse.parse(await res.json()).grouped_hits!.flatMap(group => group.hits);
+    }
+
+    const boost = "9223372036854775807";
+    const evalClause = `_eval([(num_employees:<=2):${boost}])`;
+    const rawHits = await search("mark", "_text_match:desc,num_employees:desc");
+    expect(rawHits.map(hit => hit.document.id)).toEqual(["0", "1", "2", "3"]);
+    expect(rawHits.map(hit => [hit.text_match_info?.bucket, hit.eval_sort_scores])).toEqual(
+      rawHits.map(() => [undefined, undefined]),
+    );
+    const rawScores = new Map(rawHits.map(hit => [hit.document.id, z.string().parse(hit.text_match_info?.score)]));
+
+    const bucketedHits = await search("mark", `_text_match(buckets: 2):desc,${evalClause}:desc,num_employees:desc`);
+    expect(bucketedHits.map(hit => [hit.document.id, hit.text_match_info?.bucket, hit.eval_sort_scores])).toEqual([
+      ["1", 0, [boost]], ["0", 0, ["0"]], ["3", -2, [boost]], ["2", -2, ["0"]],
+    ]);
+    expect(bucketedHits.map(hit => hit.text_match_info?.score)).toEqual(
+      ["1", "0", "3", "2"].map(id => rawScores.get(id)),
+    );
+
+    const wildcardHits = await search("*", `${evalClause}:asc,num_employees:desc`);
+    expect(wildcardHits.map(hit => [hit.document.id, hit.eval_sort_scores, hit.text_match_info])).toEqual([
+      ["2", ["0"], undefined], ["0", ["0"], undefined], ["3", [boost], undefined], ["1", [boost], undefined],
+    ]);
   });
 
   it("update a document via PATCH", async () => {
