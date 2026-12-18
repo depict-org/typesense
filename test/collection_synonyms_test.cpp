@@ -161,6 +161,48 @@ TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsRejectCollisionsAndRefreshAfte
     EXPECT_TRUE(reduce("walking").empty());
 }
 
+TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsKeepExactPriorityAndRejectCollisionsAcrossSets) {
+    ASSERT_TRUE(manager.add_synonym_index("stem-set-a").ok());
+    ASSERT_TRUE(manager.add_synonym_index("stem-set-b").ok());
+    // IDs are local to each set. Equal IDs must not hide a cross-set collision.
+    ASSERT_TRUE(manager.upsert_synonym_item("stem-set-a", R"({
+        "id":"same-id", "root":"runs", "synonyms":["jog"], "locale":"en"
+    })"_json).ok());
+    ASSERT_TRUE(manager.upsert_synonym_item("stem-set-b", R"({
+        "id":"same-id", "root":"running", "synonyms":["operate"], "locale":"en"
+    })"_json).ok());
+    auto created = collectionManager.create_collection(R"({
+        "name":"stem_multiple_sets",
+        "fields":[{"name":"title", "type":"string", "locale":"en", "stem":true}],
+        "synonym_sets":["stem-set-a", "stem-set-b"]
+    })"_json);
+    ASSERT_TRUE(created.ok()) << created.error();
+    auto collection = created.get();
+    ASSERT_TRUE(collection->add(R"({"id":"jog", "title":"jog"})").ok());
+    ASSERT_TRUE(collection->add(R"({"id":"operate", "title":"operate"})").ok());
+    auto search_ids = [&](const std::string& query) {
+        auto result = collection->search(query, {"title"}, "", {}, {}, {0}, 10, 1, FREQUENCY, {false}, 0).get();
+        std::vector<std::string> ids;
+        for(const auto& hit : result["hits"]) {
+            ids.push_back(hit["document"]["id"]);
+        }
+        std::sort(ids.begin(), ids.end());
+        EXPECT_EQ(ids.size(), result["found"]);
+        return ids;
+    };
+    for(const auto& order : std::vector<std::vector<std::string>>{
+            {"stem-set-a", "stem-set-b"}, {"stem-set-b", "stem-set-a"}}) {
+        collection->set_synonym_sets(order);
+        EXPECT_EQ((std::vector<std::string>{"jog"}), search_ids("runs"));
+        EXPECT_EQ((std::vector<std::string>{"operate"}), search_ids("running"));
+        EXPECT_TRUE(search_ids("run").empty());
+    }
+    // A set outside this collection must not suppress its valid stem fallback.
+    collection->set_synonym_sets({"stem-set-a"});
+    EXPECT_EQ((std::vector<std::string>{"jog"}), search_ids("run"));
+    collectionManager.drop_collection("stem_multiple_sets");
+}
+
 TEST_F(CollectionSynonymsTest, SynonymReductionOnLongQueryKeepsCappedExpansions) {
     // Paris P1: the old 1500-token DP took about 7 GiB; shared suffixes keep this linear.
     for(char synonym_letter = 'a'; synonym_letter <= 'i'; ++synonym_letter) {
