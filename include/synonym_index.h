@@ -123,6 +123,7 @@ struct synonym_node_t {
 };
 
 class SynonymIndex {
+    friend class SynonymIndexTestPeer;
 private:
 
     mutable std::shared_mutex mutex;

@@ -204,6 +204,79 @@ TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsKeepExactPriorityAndRejectColl
     collectionManager.drop_collection("stem_multiple_sets");
 }
 
+// Keep fault injection outside the serving API.
+class SynonymIndexTestPeer {
+public:
+    static void remove_lookup(SynonymIndex& index, int lookup) {
+        const auto id = std::string("broken");
+        if(lookup == 0) {
+            index.synonym_ids_index_map.erase(id);
+        } else if(lookup == 1) {
+            index.synonym_definitions.erase(index.synonym_ids_index_map.at(id));
+        } else {
+            index.stemmed_definitions.erase(id);
+        }
+    }
+};
+
+TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsSkipMissingLookupEntries) {
+    for(int lookup = 0; lookup < 3; ++lookup) {
+        SynonymIndex index(store, "missing-lookup-" + std::to_string(lookup));
+        for(const auto& value : std::vector<nlohmann::json>{
+                R"({"id":"broken","root":"runs","synonyms":["jog"],"locale":"en"})"_json,
+                R"({"id":"valid","root":"shoes","synonyms":["trainer"],"locale":"en"})"_json}) {
+            synonym_t synonym;
+            ASSERT_TRUE(synonym_t::parse(value, synonym).ok());
+            ASSERT_TRUE(index.add_synonym(synonym).ok());
+        }
+        SynonymIndexTestPeer::remove_lookup(index, lookup);
+        const std::vector<std::string> stems{"run"};
+        const std::vector<std::string> words{lookup == 2 ? "running" : "runs"};
+        std::vector<std::vector<std::string>> result;
+        EXPECT_NO_THROW(EXPECT_TRUE(index.synonym_reduction(words, "en", result, false, 0,
+                                                           0, UINT64_MAX, &stems))) << lookup;
+        EXPECT_TRUE(result.empty()) << lookup;
+        const std::vector<std::string> shoe_stems{"shoe"};
+        ASSERT_TRUE(index.synonym_reduction({"shoes"}, "en", result, false, 0,
+                                           0, UINT64_MAX, &shoe_stems));
+        EXPECT_EQ((std::vector<std::vector<std::string>>{{"trainer"}}), result);
+    }
+}
+
+TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsDeduplicateSearchExpansions) {
+    SynonymIndex index(store, "stem-deduplicate");
+    synonym_t synonym;
+    ASSERT_TRUE(synonym_t::parse(R"({"id":"cars","synonyms":["car","cars","vehicle","vehicles"],"locale":"en"})"_json,
+                                synonym).ok());
+    ASSERT_TRUE(index.add_synonym(synonym).ok());
+    auto reduce = [&](const std::vector<std::string>& words, bool use_stems = true) {
+        auto stemmer = StemmerManager::get_instance().get_stemmer("en");
+        auto stems = words;
+        for(auto& word : stems) word = stemmer->stem(word);
+        std::vector<std::vector<std::string>> result;
+        EXPECT_TRUE(index.synonym_reduction(words, "en", result, false, 0, 0, UINT64_MAX,
+                                            use_stems ? &stems : nullptr));
+        return result;
+    };
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"vehicle"}}), reduce({"cars"}));
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"car"}}), reduce({"vehicles"}));
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"black", "vehicle"}}), reduce({"black", "cars"}));
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"car"}, {"vehicle"}, {"vehicles"}}), reduce({"cars"}, false));
+
+    SynonymIndex second(store, "stem-deduplicate-second");
+    ASSERT_TRUE(synonym_t::parse(R"({"id":"other","root":"cars","synonyms":["vehicles"],"locale":"en"})"_json,
+                                synonym).ok());
+    ASSERT_TRUE(second.add_synonym(synonym).ok());
+    const std::vector<std::string> stems{"car"};
+    for(const auto& order : std::vector<std::vector<const SynonymIndex*>>{{&index, &second}, {&second, &index}}) {
+        std::vector<std::vector<std::string>> result;
+        ASSERT_TRUE(SynonymIndex::synonym_reduction_across_sets(order, {"cars"}, "en", result,
+                                                              false, 0, 0, UINT64_MAX, &stems));
+        ASSERT_EQ(1, result.size());
+        EXPECT_EQ("vehicl", StemmerManager::get_instance().get_stemmer("en")->stem(result[0][0]));
+    }
+}
+
 TEST_F(CollectionSynonymsTest, SynonymReductionOnLongQueryKeepsCappedExpansions) {
     // Paris P1: the old 1500-token DP took about 7 GiB; shared suffixes keep this linear.
     for(char synonym_letter = 'a'; synonym_letter <= 'i'; ++synonym_letter) {
