@@ -171,11 +171,12 @@ TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsKeepExactPriorityAndRejectColl
     ASSERT_TRUE(manager.upsert_synonym_item("stem-set-b", R"({
         "id":"same-id", "root":"running", "synonyms":["operate"], "locale":"en"
     })"_json).ok());
-    auto created = collectionManager.create_collection(R"({
+    nlohmann::json schema = R"({
         "name":"stem_multiple_sets",
         "fields":[{"name":"title", "type":"string", "locale":"en", "stem":true}],
         "synonym_sets":["stem-set-a", "stem-set-b"]
-    })"_json);
+    })"_json;
+    auto created = collectionManager.create_collection(schema);
     ASSERT_TRUE(created.ok()) << created.error();
     auto collection = created.get();
     ASSERT_TRUE(collection->add(R"({"id":"jog", "title":"jog"})").ok());
