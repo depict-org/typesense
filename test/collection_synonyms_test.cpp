@@ -130,7 +130,7 @@ TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsKeepDirectionLocaleAndExactMat
     EXPECT_EQ((std::vector<std::vector<std::string>>{{"device"}}), reduce({"model200"}, "en"));
     add(R"({"id":"multi","synonyms":["car","vehicle"],"locale":"en"})"_json);
     auto expanded = reduce({"cars"}, "en");
-    EXPECT_NE(expanded.end(), std::find(expanded.begin(), expanded.end(), std::vector<std::string>{"vehicle"}));
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"vehicle"}}), expanded);
 }
 
 TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsRejectCollisionsAndRefreshAfterChanges) {
