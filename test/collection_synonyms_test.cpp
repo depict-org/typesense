@@ -125,9 +125,9 @@ TEST_F(CollectionSynonymsTest, BuiltinStemSynonymsKeepDirectionLocaleAndExactMat
     EXPECT_TRUE(reduce({"trainers"}, "en").empty());
     add(R"({"id":"exact-brand","root":"running shoes","synonyms":["brand model"],"locale":"en"})"_json);
     EXPECT_EQ((std::vector<std::vector<std::string>>{{"brand", "model"}}), reduce({"running", "shoes"}, "en"));
-    add(R"({"id":"model","root":"x100","synonyms":["device"],"locale":"en"})"_json);
-    EXPECT_TRUE(reduce({"x100s"}, "en").empty());
-    EXPECT_EQ((std::vector<std::vector<std::string>>{{"device"}}), reduce({"x100"}, "en"));
+    add(R"({"id":"model","root":"model200","synonyms":["device"],"locale":"en"})"_json);
+    EXPECT_TRUE(reduce({"model200s"}, "en").empty());
+    EXPECT_EQ((std::vector<std::vector<std::string>>{{"device"}}), reduce({"model200"}, "en"));
     add(R"({"id":"multi","synonyms":["car","vehicle"],"locale":"en"})"_json);
     auto expanded = reduce({"cars"}, "en");
     EXPECT_NE(expanded.end(), std::find(expanded.begin(), expanded.end(), std::vector<std::string>{"vehicle"}));

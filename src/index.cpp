@@ -3969,7 +3969,7 @@ Option<bool> Index::search(std::vector<query_tokens_t>& field_query_tokens, cons
         const bool do_stemming = found_search_field && search_field_it->stem;
         std::vector<std::string> synonym_stem_tokens;
         // Reuse the field's built-in tokens. Custom dictionaries keep their existing lookup.
-        if(enable_synonyms && do_stemming && search_field_it->stem_dictionary.empty()) {
+        if(enable_synonyms && !synonym_sets.empty() && do_stemming && search_field_it->stem_dictionary.empty()) {
             for(const auto& token : field_query_tokens[0].q_include_tokens) {
                 synonym_stem_tokens.push_back(token.value);
             }
