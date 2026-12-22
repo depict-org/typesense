@@ -1738,6 +1738,24 @@ void filter_result_iterator_t::init(const bool& enable_lazy_evaluation, const bo
         validity = invalid;
         return;
     } else if (f.is_string()) {
+        if (!a_filter.comparators.empty() && a_filter.comparators[0] == EXACT_MATCH) {
+            const auto matches = index->facet_index_v4->exact_match(a_filter.field_name, a_filter.values);
+            filter_result.count = matches.size();
+            filter_result.docs = new uint32_t[filter_result.count];
+            std::copy(matches.begin(), matches.end(), filter_result.docs);
+            if (a_filter.apply_not_equals) {
+                apply_not_equals(index->seq_ids->uncompress(), index->seq_ids->num_ids(),
+                                 filter_result.docs, filter_result.count);
+            }
+            is_filter_result_initialized = true;
+            approx_filter_ids_length = filter_result.count;
+            if (filter_result.count == 0) {
+                validity = invalid;
+            } else {
+                seq_id = filter_result.docs[result_index];
+            }
+            return;
+        }
         art_tree* t = index->search_index.at(a_filter.field_name);
 
         for (uint32_t i = 0; i < a_filter.values.size(); i++) {
@@ -3222,6 +3240,15 @@ bool filter_result_iterator_t::validate_object_filter_helper(Index const* const 
 
         const auto& nested_field = filter_exp.field_name.substr(pos+1, filter_exp.field_name.size() - (pos+1));
         field f = index->search_schema.at(filter_exp.field_name);
+
+        if (!filter_exp.comparators.empty() && filter_exp.comparators[0] == EXACT_MATCH) {
+            const bool matches = doc.contains(nested_field) &&
+                std::any_of(filter_exp.values.begin(), filter_exp.values.end(), [&](const std::string& value) {
+                    return facet_index_t::normalize_facet_value(doc[nested_field].get<std::string>()) ==
+                           facet_index_t::normalize_facet_value(value);
+                });
+            return filter_exp.apply_not_equals ? !matches : matches;
+        }
 
         using fieldType = std::variant<int64_t, float, bool, std::string>;
         fieldType doc_val, filter_val;

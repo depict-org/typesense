@@ -425,6 +425,35 @@ Option<bool> toFilter(const std::string& expression,
     StringUtils::trim(field_name);
     field_name = object_field_prefix + field_name;
 
+    std::string exact_value = expression.substr(found_index + 1);
+    StringUtils::trim(exact_value);
+    const bool exact_negative = exact_value.rfind("!==", 0) == 0;
+    if ((exact_negative || exact_value.rfind("==", 0) == 0) &&
+        (field_name == "id" || search_schema.count(field_name))) {
+        const auto facet_field = search_schema.find(field_name);
+        if (facet_field == search_schema.end() || !facet_field->is_string() ||
+            !facet_field->facet || !facet_field->index) {
+            return Option<bool>(400, "Error with filter field `" + field_name +
+                "`: `:==` and `:!==` compare whole facet values, so they work only on an indexed string field with `facet: true`.");
+        }
+        exact_value = exact_value.substr(exact_negative ? 3 : 2);
+        StringUtils::trim(exact_value);
+        filter_exp = {field_name, {}, {}};
+        if (exact_value.size() >= 2 && exact_value.front() == '[' && exact_value.back() == ']') {
+            StringUtils::split_to_values(exact_value.substr(1, exact_value.size() - 2), filter_exp.values);
+        } else if (exact_value.size() >= 2 && exact_value.front() == '`' && exact_value.back() == '`') {
+            StringUtils::split_to_values(exact_value, filter_exp.values);
+        } else if (!exact_value.empty()) {
+            filter_exp.values.push_back(exact_value);
+        }
+        if (filter_exp.values.empty()) {
+            return Option<bool>(400, "Error with filter field `" + field_name + "`: Filter value cannot be empty.");
+        }
+        filter_exp.comparators.assign(filter_exp.values.size(), EXACT_MATCH);
+        filter_exp.apply_not_equals = exact_negative;
+        return Option<bool>(true);
+    }
+
     if (field_name == "id") {
         std::string&& raw_value = expression.substr(found_index + 1, std::string::npos);
         StringUtils::trim(raw_value);

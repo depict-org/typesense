@@ -35,6 +35,147 @@ protected:
     }
 };
 
+
+TEST_F(CollectionFilteringTest, ExactRawFacetFilters) {
+    std::vector<field> fields = {
+        field("label", field_types::STRING, true, true),
+        field("labels", field_types::STRING_ARRAY, true, true),
+        field("plain", field_types::STRING, false, true),
+        field("number", field_types::INT32, true, true),
+        field("flag", field_types::BOOL, true, true)
+    };
+    auto created = collectionManager.create_collection("exact_facets", 1, fields, "");
+    ASSERT_TRUE(created.ok());
+    auto collection = created.get();
+    const std::string long_prefix(255, 'x');
+    const std::vector<std::string> values = {"3XL", "3XL+", "1/2", "12", "C&A", "CA", "å", "a",
+        "XL", "xl", "+", "US_1:3XL", "US_13:XL", "XL*", "\"XL\"", " XL ",
+        long_prefix + "a", long_prefix + "b"};
+    auto document = [&](size_t position, const std::string& value) {
+        return nlohmann::json{{"id", std::to_string(position)}, {"label", value},
+            {"labels", {value, "shared"}}, {"plain", value}, {"number", 1}, {"flag", true}};
+    };
+    for(size_t position = 0; position < values.size(); position++) {
+        ASSERT_TRUE(collection->add(document(position, values[position]).dump()).ok());
+    }
+    ASSERT_TRUE(collection->add(R"({"id":"missing"})").ok());
+    auto search = [&](const std::string& filter_by, const std::vector<std::string>& facets = std::vector<std::string>{}) {
+        return collection->search("*", {}, filter_by, facets, {}, {0}, 250, 1, FREQUENCY, {false}, 0, {}, {}, 100);
+    };
+    auto facet_index = collection->_get_index()->_get_facet_index();
+    for(bool drop_value_lists: {false, true}) {
+        SCOPED_TRACE(drop_value_lists ? "dropped value lists" : "present value lists");
+        if(drop_value_lists) {
+            for(const auto& name: {"label", "labels"}) {
+                // Exercise the production sparse-facet transition without inserting 20,000 unrelated documents.
+                facet_index->check_for_high_cardinality(name, 20000);
+                ASSERT_FALSE(facet_index->has_value_index(name));
+            }
+        }
+        for(const std::string name: {"label", "labels"}) {
+            auto facets = search("", {name});
+            ASSERT_TRUE(facets.ok()) << facets.error();
+            std::map<std::string, size_t> counts;
+            const auto facet_results = facets.get();
+            for(const auto& entry: facet_results["facet_counts"][0]["counts"]) {
+                counts[entry["value"].get<std::string>()] = entry["count"].get<size_t>();
+            }
+            for(size_t position = 0; position < values.size(); position++) {
+                SCOPED_TRACE(name + ": " + values[position]);
+                const bool case_variants = position == 8 || position == 9 || position == 15;
+                size_t facet_count = case_variants ? counts["XL"] + counts["xl"] + counts[" XL "] :
+                    counts[values[position].substr(0, 255)];
+                // A symbol-only scalar has no postings; the array retains its raw value via "shared".
+                const size_t expected_count = case_variants ? 3 : position >= 16 ? 2 :
+                    name == "label" && position == 10 ? 0 : 1;
+                ASSERT_EQ(expected_count, facet_count);
+                auto positive = search(name + ":==`" + values[position] + "`");
+                ASSERT_TRUE(positive.ok()) << positive.error();
+                EXPECT_EQ(facet_count, positive.get()["found"]);
+                if(facet_count == 1) {
+                    EXPECT_EQ(std::to_string(position), positive.get()["hits"][0]["document"]["id"]);
+                }
+                auto negative = search(name + ":!==[`" + values[position] + "`]");
+                ASSERT_TRUE(negative.ok()) << negative.error();
+                EXPECT_EQ(values.size() + 1 - facet_count, negative.get()["found"]);
+            }
+            EXPECT_EQ(2, search(name + ":==[3XL,1/2]").get()["found"]);
+            EXPECT_EQ(values.size() - 1, search(name + ":!==[3XL,1/2]").get()["found"]);
+            EXPECT_EQ(3, search(name + ":==[XL,xl]").get()["found"]);
+            EXPECT_EQ(0, search(name + ":==absent").get()["found"]);
+            EXPECT_EQ(values.size() + 1, search(name + ":!==absent").get()["found"]);
+            EXPECT_EQ(1, search(name + ":==3XL && " + name + ":!==3XL+").get()["found"]);
+            EXPECT_EQ(2, search(name + ":==3XL || " + name + ":==3XL+").get()["found"]);
+            // The existing token-based equality still considers these two values equal.
+            EXPECT_EQ(2, search(name + ":=3XL").get()["found"]);
+        }
+        ASSERT_TRUE(collection->add(document(0, "3XL+").dump(), UPSERT).ok());
+        for(const std::string name: {"label", "labels"}) {
+            EXPECT_EQ(0, search(name + ":==3XL").get()["found"]);
+            EXPECT_EQ(2, search(name + ":==3XL+").get()["found"]);
+            EXPECT_EQ(values.size() - 1, search(name + ":!==3XL+").get()["found"]);
+        }
+        ASSERT_TRUE(collection->remove("1").ok());
+        for(const std::string name: {"label", "labels"}) {
+            EXPECT_EQ(1, search(name + ":==3XL+").get()["found"]);
+            EXPECT_EQ(values.size() - 1, search(name + ":!==3XL+").get()["found"]);
+        }
+        ASSERT_TRUE(collection->add(document(0, values[0]).dump(), UPSERT).ok());
+        ASSERT_TRUE(collection->add(document(1, values[1]).dump()).ok());
+    }
+    for(const std::string name: {"plain", "number", "flag", "id"}) {
+        for(const std::string comparator: {":==", ":!=="}) {
+            auto refused = search(name + comparator + "1");
+            ASSERT_FALSE(refused.ok()) << name;
+            EXPECT_EQ(400, refused.code());
+            EXPECT_EQ("Error with filter field `" + name +
+                "`: `:==` and `:!==` compare whole facet values, so they work only on an indexed string field with `facet: true`.", refused.error());
+        }
+    }
+    auto nested_schema = R"({"name":"exact_nested", "enable_nested_fields":true,
+        "fields":[{"name":"variants","type":"object[]"},
+                  {"name":"variants.label","type":"string[]","facet":true},
+                  {"name":"variants.kind","type":"string[]"}]})"_json;
+    auto nested = collectionManager.create_collection(nested_schema);
+    ASSERT_TRUE(nested.ok());
+    ASSERT_TRUE(nested.get()->add(R"({"id":"nested","variants":[
+        {"label":"3XL", "kind":"first"}, {"label":"3XL+", "kind":"second"}]})").ok());
+    EXPECT_EQ(1, nested.get()->search("*", {}, "variants.{label:==3XL && kind:=first}", {}, {}, {0}).get()["found"]);
+    EXPECT_EQ(0, nested.get()->search("*", {}, "variants.{label:==3XL && kind:=second}", {}, {}, {0}).get()["found"]);
+    for(const std::string empty: {"label:==", "label:==[]", "label:!==[]"}) {
+        auto refused = search(empty);
+        EXPECT_FALSE(refused.ok());
+        EXPECT_EQ(400, refused.code());
+        EXPECT_EQ("Error with filter field `label`: Filter value cannot be empty.", refused.error());
+    }
+}
+
+TEST_F(CollectionFilteringTest, ExactRawFacetFiltersKeepMissingFieldRecovery) {
+    auto created = collectionManager.create_collection("exact_missing", 1,
+        {field("label", field_types::STRING, true)}, "");
+    ASSERT_TRUE(created.ok());
+    ASSERT_TRUE(created.get()->add(R"({"id":"1","label":"x"})").ok());
+    for(const std::string comparator: {"=", "==", "!=="}) {
+        SCOPED_TRACE(comparator);
+        std::map<std::string, std::string> params = {
+            {"collection", "exact_missing"}, {"q", "*"},
+            {"filter_by", "absent:" + comparator + "x"}, {"validate_field_names", "true"}
+        };
+        nlohmann::json embedded;
+        std::string response;
+        const auto started = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        auto checked = collectionManager.do_search(params, embedded, response, started);
+        ASSERT_FALSE(checked.ok());
+        EXPECT_EQ(400, checked.code());
+        EXPECT_EQ("Could not find a filter field named `absent` in the schema.", checked.error());
+        params["validate_field_names"] = "false";
+        auto unchecked = collectionManager.do_search(params, embedded, response, started);
+        ASSERT_TRUE(unchecked.ok()) << unchecked.error();
+        EXPECT_EQ(0, nlohmann::json::parse(response)["found"]);
+    }
+}
+
 TEST_F(CollectionFilteringTest, FilterOnTextFields) {
     Collection *coll_array_fields;
 
