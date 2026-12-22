@@ -6147,10 +6147,19 @@ void Collection::remove_document(nlohmann::json & document, const uint32_t seq_i
         }
     }
 
+    // Freeze the schema across preparation and erasure, without holding an exclusive lock
+    // while tokenizing the old text (updates prepare alongside their new-document tokens).
+    std::shared_lock alter_shlock(alter_mutex);
+    removal_tokens_t removal_tokens;
+    {
+        std::shared_lock prepare_lock(mutex);
+        removal_tokens = Index::prepare_remove_tokens(document, search_schema,
+                                                     symbols_to_index, token_separators);
+    }
     {
         std::unique_lock lock(mutex);
 
-        index->remove(seq_id, document, {}, false);
+        index->remove(seq_id, document, {}, false, nullptr, &removal_tokens);
         if (num_documents != 0) {
             num_documents -= 1;
         }
