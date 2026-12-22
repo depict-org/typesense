@@ -27,8 +27,6 @@ struct doc_seq_id_t {
     bool is_new;
 };
 
-struct stored_document_keys_t;
-
 struct highlight_field_t {
     std::string name;
     bool fully_highlighted;
@@ -482,9 +480,6 @@ private:
 
     std::string get_seq_id_key(uint32_t seq_id) const;
 
-    Option<bool> get_document_from_store(const std::string& seq_id_key, nlohmann::json& document,
-                                         bool raw_doc, const stored_document_keys_t* stored_keys) const;
-
     static bool handle_highlight_text(std::string& text, const bool& normalise, const field& search_field,
                                       const bool& is_arr_obj_ele,
                                       const std::vector<char>& symbols_to_index, const std::vector<char>& token_separators,
@@ -839,7 +834,8 @@ public:
 
     static uint32_t get_seq_id_from_key(const std::string & key);
 
-    Option<bool> get_document_from_store(const std::string & seq_id_key, nlohmann::json & document, bool raw_doc = false) const;
+    Option<bool> get_document_from_store(const std::string& seq_id_key, nlohmann::json& document, bool raw_doc = false,
+                                         const tsl::htrie_set<char>* stored_keys = nullptr) const;
 
     Option<bool> get_document_from_store(const uint32_t& seq_id, nlohmann::json & document, bool raw_doc = false) const;
 

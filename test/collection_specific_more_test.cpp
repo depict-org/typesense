@@ -4487,9 +4487,10 @@ static nlohmann::json search_stored_hits(std::map<std::string, std::string> para
 }
 
 TEST_F(CollectionSpecificMoreTest, StoredHitProjectionMatchesFullRead) {
-    auto created = collectionManager.create_collection(R"({"name":"projected","fields":[
+    auto schema = R"({"name":"projected","fields":[
         {"name":"title","type":"string"},{"name":"brand","type":"string","facet":true}
-    ]})"_json);
+    ]})"_json;
+    auto created = collectionManager.create_collection(schema);
     ASSERT_TRUE(created.ok()) << created.error();
     auto* collection = created.get();
     ASSERT_TRUE(collection->add(R"({"id":"p1","title":"Red shoe","brand":"Studio","sto":1,
@@ -4519,8 +4520,8 @@ TEST_F(CollectionSpecificMoreTest, StoredHitProjectionMatchesFullRead) {
 }
 
 TEST_F(CollectionSpecificMoreTest, StoredHitProjectionFallsBackOnUnterminatedString) {
-    auto created = collectionManager.create_collection(
-        R"({"name":"malformed","fields":[{"name":"title","type":"string"}]})"_json);
+    auto schema = R"({"name":"malformed","fields":[{"name":"title","type":"string"}]})"_json;
+    auto created = collectionManager.create_collection(schema);
     ASSERT_TRUE(created.ok()) << created.error();
     auto* collection = created.get();
     ASSERT_TRUE(collection->add(R"({"id":"p1","title":"shoe"})").ok());

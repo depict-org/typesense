@@ -43,11 +43,6 @@ const std::string curation_t::MATCH_CONTAINS = "contains";
 
 const int ALTER_STATUS_MSG_COUNT = 5; // we keep track of last 5 status of alter op
 
-struct stored_document_keys_t {
-    const tsl::htrie_set<char>& includes;
-    tsl::htrie_set<char> required;
-};
-
 struct sort_fields_guard_t {
     std::vector<sort_by> sort_fields_std;
 
@@ -3358,16 +3353,18 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
                                  search_params->qtoken_set, highlight_items);
     }
 
-    stored_document_keys_t stored_keys{include_fields_full, tsl::htrie_set<char>()};
-    if(!include_fields_full.empty() && !enable_nested_fields && reference_fields.empty() &&
-       ref_include_exclude_fields_vec.empty()) {
-        stored_keys.required.insert(group_by_fields.begin(), group_by_fields.end());
+    const bool use_keep_set = !include_fields_full.empty() && !enable_nested_fields && reference_fields.empty() &&
+                              ref_include_exclude_fields_vec.empty();
+    tsl::htrie_set<char> stored_keys;
+    if(use_keep_set) {
+        stored_keys = include_fields_full;
+        stored_keys.insert(group_by_fields.begin(), group_by_fields.end());
         for(const auto& item: highlight_items) {
-            stored_keys.required.insert(item.name);
-            stored_keys.required.insert(std::string_view(item.name).substr(0, item.name.find('.')));
+            stored_keys.insert(item.name);
+            stored_keys.insert(std::string_view(item.name).substr(0, item.name.find('.')));
         }
-        stored_keys.required.insert(".flat");
-        stored_keys.required.insert(fields::reference_helper_fields);
+        stored_keys.insert(".flat");
+        stored_keys.insert(fields::reference_helper_fields);
     }
 
     nlohmann::json result = nlohmann::json::object();
@@ -3407,7 +3404,7 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
 
             nlohmann::json document;
             const auto document_op = get_document_from_store(seq_id_key, document, false,
-                                                              stored_keys.required.empty() ? nullptr : &stored_keys);
+                                                              use_keep_set ? &stored_keys : nullptr);
 
             if(!document_op.ok()) {
                 LOG(ERROR) << "Document fetch error. " << document_op.error();
@@ -6615,7 +6612,7 @@ bool skip_stored_string(std::string_view& input) {
     return false;
 }
 
-bool select_stored_keys(std::string_view input, const stored_document_keys_t& keys, std::string& selected) {
+bool select_stored_keys(std::string_view input, const tsl::htrie_set<char>& keys, std::string& selected) {
     if(input.size() < 2 || input.front() != '{' || input.back() != '}') {
         return false;
     }
@@ -6628,14 +6625,9 @@ bool select_stored_keys(std::string_view input, const stored_document_keys_t& ke
         if(input.front() != '"' || !skip_stored_string(input) || input.empty() || input.front() != ':') {
             return false;
         }
-        auto key = member.substr(1, member.size() - input.size() - 2);
-        nlohmann::json decoded;
+        const auto key = member.substr(1, member.size() - input.size() - 2);
         if(key.find('\\') != std::string_view::npos) {
-            decoded = nlohmann::json::parse(member.data(), input.data(), nullptr, false);
-            if(!decoded.is_string()) {
-                return false;
-            }
-            key = decoded.get_ref<const std::string&>();
+            return false;
         }
         input.remove_prefix(1);
         while(!input.empty() && (input.front() != ',' || !closings.empty())) {
@@ -6661,8 +6653,8 @@ bool select_stored_keys(std::string_view input, const stored_document_keys_t& ke
         }
 
         // Match prune_doc's rule for retaining the root of an included path.
-        const auto prefix = keys.includes.equal_prefix_range(key);
-        if(prefix.first != prefix.second || keys.required.count(key) != 0) {
+        const auto prefix = keys.equal_prefix_range(key);
+        if(prefix.first != prefix.second) {
             if(selected.size() > 1) {
                 selected += ',';
             }
@@ -6680,13 +6672,8 @@ bool select_stored_keys(std::string_view input, const stored_document_keys_t& ke
 }
 }
 
-Option<bool> Collection::get_document_from_store(const std::string &seq_id_key,
-                                                 nlohmann::json& document, bool raw_doc) const {
-    return get_document_from_store(seq_id_key, document, raw_doc, nullptr);
-}
-
 Option<bool> Collection::get_document_from_store(const std::string& seq_id_key, nlohmann::json& document,
-                                                bool raw_doc, const stored_document_keys_t* stored_keys) const {
+                                                bool raw_doc, const tsl::htrie_set<char>* stored_keys) const {
     std::string json_doc_str;
     const auto io_start = request_time_us();
     StoreStatus json_doc_status = store->get(seq_id_key, json_doc_str);
