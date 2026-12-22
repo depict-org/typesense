@@ -4475,3 +4475,61 @@ TEST_F(CollectionSpecificMoreTest, NestedFieldSingleTokenSnippetTruncation) {
     
     collectionManager.drop_collection("coll1");
 }
+
+static nlohmann::json search_stored_hits(std::map<std::string, std::string> params) {
+    nlohmann::json embedded;
+    std::string response;
+    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    auto searched = CollectionManager::do_search(params, embedded, response, now);
+    EXPECT_TRUE(searched.ok()) << searched.error();
+    return searched.ok() ? nlohmann::json::parse(response) : nlohmann::json::object();
+}
+
+TEST_F(CollectionSpecificMoreTest, StoredHitProjectionMatchesFullRead) {
+    auto schema = R"({"name":"projected","fields":[
+        {"name":"title","type":"string"},{"name":"brand","type":"string","facet":true}
+    ]})"_json;
+    auto created = collectionManager.create_collection(schema);
+    ASSERT_TRUE(created.ok()) << created.error();
+    auto* collection = created.get();
+    ASSERT_TRUE(collection->add(R"({"id":"p1","title":"Red shoe","brand":"Studio","sto":1,
+        "stock":{"meta":-1.25e+2,"other":2},"stock_sizes":[{"name":"M"}],
+        "variants":"[{\"sku\":\"café \\\"M\\\" \\\\\",\"size\":3}]","embedding":[0.5,-0.25]})").ok());
+
+    for(const std::string fields: {"id", "id,variants,stock.meta,stock_sizes", "id,sto"}) {
+        const std::string exclude = fields == "id,sto" ? "embedding" : "";
+        const auto result = search_stored_hits({
+            {"collection", "projected"}, {"q", "shoe"}, {"query_by", "title"}, {"group_by", "brand"},
+            {"group_limit", "1"}, {"highlight_fields", "title"}, {"include_fields", fields}, {"exclude_fields", exclude}
+        });
+        const auto& group = result.at("grouped_hits").at(0);
+        const auto& hit = group.at("hits").at(0);
+        ASSERT_EQ("Studio", group.at("group_key").at(0));
+        ASSERT_EQ("Red <mark>shoe</mark>", hit.at("highlight").at("title").at("snippet"));
+
+        nlohmann::json document;
+        ASSERT_TRUE(collection->get_document_from_store(uint32_t{0}, document).ok());
+        std::vector<std::string> include;
+        StringUtils::split(fields, include, ",");
+        const tsl::htrie_set<char> included(include.begin(), include.end());
+        ASSERT_TRUE(Collection::prune_doc(document, included, exclude.empty() ?
+            tsl::htrie_set<char>{} : tsl::htrie_set<char>{"embedding"}).ok());
+        ASSERT_EQ(document.dump(), hit.at("document").dump());
+    }
+}
+
+TEST_F(CollectionSpecificMoreTest, StoredHitProjectionFallsBackOnUnterminatedString) {
+    auto schema = R"({"name":"malformed","fields":[{"name":"title","type":"string"}]})"_json;
+    auto created = collectionManager.create_collection(schema);
+    ASSERT_TRUE(created.ok()) << created.error();
+    auto* collection = created.get();
+    ASSERT_TRUE(collection->add(R"({"id":"p1","title":"shoe"})").ok());
+    const auto store_key = collection->get_seq_id_collection_prefix() + "_" + StringUtils::serialize_uint32_t(0);
+    ASSERT_TRUE(store->insert(store_key, R"({"id":"p1","title":"shoe","skipped":{"value":"unfinished}})"));
+    for(const std::string fields: {"", "id"}) {
+        const auto result = search_stored_hits({{"collection", "malformed"}, {"q", "*"}, {"include_fields", fields}});
+        ASSERT_EQ(1, result.at("found"));
+        ASSERT_TRUE(result.at("hits").empty());
+    }
+}

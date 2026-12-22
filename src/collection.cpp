@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <sstream>
+#include <string_view>
 #include <match_score.h>
 #include <string_utils.h>
 #include <art.h>
@@ -3352,6 +3353,20 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
                                  search_params->qtoken_set, highlight_items);
     }
 
+    const bool use_keep_set = !include_fields_full.empty() && !enable_nested_fields && reference_fields.empty() &&
+                              ref_include_exclude_fields_vec.empty();
+    tsl::htrie_set<char> stored_keys;
+    if(use_keep_set) {
+        stored_keys = include_fields_full;
+        stored_keys.insert(group_by_fields.begin(), group_by_fields.end());
+        for(const auto& item: highlight_items) {
+            stored_keys.insert(item.name);
+            stored_keys.insert(std::string_view(item.name).substr(0, item.name.find('.')));
+        }
+        stored_keys.insert(".flat");
+        stored_keys.insert(fields::reference_helper_fields);
+    }
+
     nlohmann::json result = nlohmann::json::object();
     result["found"] = total;
     if(group_limit != 0) {
@@ -3388,7 +3403,8 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
             const std::string& seq_id_key = get_seq_id_key((uint32_t) field_order_kv->key);
 
             nlohmann::json document;
-            const Option<bool> & document_op = get_document_from_store(seq_id_key, document);
+            const auto document_op = get_document_from_store(seq_id_key, document, false,
+                                                              use_keep_set ? &stored_keys : nullptr);
 
             if(!document_op.ok()) {
                 LOG(ERROR) << "Document fetch error. " << document_op.error();
@@ -6579,8 +6595,85 @@ Option<bool> Collection::get_document_from_store(const uint32_t& seq_id,
     return get_document_from_store(get_seq_id_key(seq_id), document, raw_doc);
 }
 
-Option<bool> Collection::get_document_from_store(const std::string &seq_id_key,
-                                                 nlohmann::json& document, bool raw_doc) const {
+namespace {
+bool skip_stored_string(std::string_view& input) {
+    for(size_t offset = 1; offset < input.size(); ++offset) {
+        if(input[offset] == '"') {
+            input.remove_prefix(offset + 1);
+            return true;
+        }
+        if(input[offset] == '\\') {
+            if(++offset == input.size() ||
+               std::string_view(R"("\\/bfnrtu)").find(input[offset]) == std::string_view::npos) {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+bool select_stored_keys(std::string_view input, const tsl::htrie_set<char>& keys, std::string& selected) {
+    if(input.size() < 2 || input.front() != '{' || input.back() != '}') {
+        return false;
+    }
+    input.remove_prefix(1);
+    input.remove_suffix(1);
+    selected = "{";
+    std::vector<char> closings;
+    while(!input.empty()) {
+        const auto member = input;
+        if(input.front() != '"' || !skip_stored_string(input) || input.empty() || input.front() != ':') {
+            return false;
+        }
+        const auto key = member.substr(1, member.size() - input.size() - 2);
+        if(key.find('\\') != std::string_view::npos) {
+            return false;
+        }
+        input.remove_prefix(1);
+        while(!input.empty() && (input.front() != ',' || !closings.empty())) {
+            const char byte = input.front();
+            if(byte == '"') {
+                if(!skip_stored_string(input)) {
+                    return false;
+                }
+                continue;
+            }
+            if(byte == '{' || byte == '[') {
+                closings.push_back(byte == '{' ? '}' : ']');
+            } else if(byte == '}' || byte == ']') {
+                if(closings.empty() || closings.back() != byte) {
+                    return false;
+                }
+                closings.pop_back();
+            }
+            input.remove_prefix(1);
+        }
+        if(!closings.empty()) {
+            return false;
+        }
+
+        // Match prune_doc's rule for retaining the root of an included path.
+        const auto prefix = keys.equal_prefix_range(key);
+        if(prefix.first != prefix.second) {
+            if(selected.size() > 1) {
+                selected += ',';
+            }
+            selected.append(member.substr(0, member.size() - input.size()));
+        }
+        if(!input.empty()) {
+            input.remove_prefix(1);
+            if(input.empty()) {
+                return false;
+            }
+        }
+    }
+    selected += '}';
+    return true;
+}
+}
+
+Option<bool> Collection::get_document_from_store(const std::string& seq_id_key, nlohmann::json& document,
+                                                bool raw_doc, const tsl::htrie_set<char>* stored_keys) const {
     std::string json_doc_str;
     const auto io_start = request_time_us();
     StoreStatus json_doc_status = store->get(seq_id_key, json_doc_str);
@@ -6601,6 +6694,13 @@ Option<bool> Collection::get_document_from_store(const std::string &seq_id_key,
     }
 
     try {
+        std::string selected;
+        if(stored_keys && select_stored_keys(json_doc_str, *stored_keys, selected)) {
+            document = nlohmann::json::parse(selected, nullptr, false);
+            if(!document.is_discarded()) {
+                return Option<bool>(true);
+            }
+        }
         document = nlohmann::json::parse(json_doc_str);
     } catch(...) {
         return Option<bool>(500, "Error while parsing stored document with sequence ID: " + seq_id_key);

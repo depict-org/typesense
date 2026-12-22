@@ -834,7 +834,8 @@ public:
 
     static uint32_t get_seq_id_from_key(const std::string & key);
 
-    Option<bool> get_document_from_store(const std::string & seq_id_key, nlohmann::json & document, bool raw_doc = false) const;
+    Option<bool> get_document_from_store(const std::string& seq_id_key, nlohmann::json& document, bool raw_doc = false,
+                                         const tsl::htrie_set<char>* stored_keys = nullptr) const;
 
     Option<bool> get_document_from_store(const uint32_t& seq_id, nlohmann::json & document, bool raw_doc = false) const;
 
