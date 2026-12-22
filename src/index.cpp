@@ -7709,7 +7709,7 @@ void Index::remove_field(uint32_t seq_id, nlohmann::json& document, const std::s
     // Go through all the field names and find the keys+values so that they can be removed from in-memory index
     if(search_field.type == field_types::STRING_ARRAY || search_field.type == field_types::STRING) {
         std::vector<std::string> tokens;
-        tokenize_string_field(document, search_field, tokens, search_field.locale, symbols_to_index, token_separators);
+        tokenize_string_field(document, search_field, tokens, symbols_to_index, token_separators);
 
         for(size_t i = 0; i < tokens.size(); i++) {
             const auto& token = tokens[i];
@@ -7931,19 +7931,20 @@ Option<uint32_t> Index::remove(const uint32_t seq_id, nlohmann::json & document,
 }
 
 void Index::tokenize_string_field(const nlohmann::json& document, const field& search_field,
-                                  std::vector<std::string>& tokens, const std::string& locale,
+                                  std::vector<std::string>& tokens,
                                   const std::vector<char>& symbols_to_index,
                                   const std::vector<char>& token_separators) {
-
-    const std::string& field_name = search_field.name;
-
+    // Remove exactly the keys insertion wrote, including stemming and truncation.
+    std::unordered_map<std::string, std::vector<uint32_t>> token_to_offsets;
+    const auto& field_symbols = search_field.symbols_to_index.empty() ? symbols_to_index : search_field.symbols_to_index;
+    const auto& field_separators = search_field.token_separators.empty() ? token_separators : search_field.token_separators;
     if(search_field.type == field_types::STRING) {
-        Tokenizer(document[field_name], true, false, locale, symbols_to_index, token_separators).tokenize(tokens);
+        tokenize_string(document[search_field.name], search_field, field_symbols, field_separators, token_to_offsets);
     } else if(search_field.type == field_types::STRING_ARRAY) {
-        const std::vector<std::string>& values = document[field_name].get<std::vector<std::string>>();
-        for(const std::string & value: values) {
-            Tokenizer(value, true, false, locale, symbols_to_index, token_separators).tokenize(tokens);
-        }
+        tokenize_string_array(document[search_field.name], search_field, field_symbols, field_separators, token_to_offsets);
+    }
+    for(const auto& token_offsets : token_to_offsets) {
+        tokens.push_back(token_offsets.first);
     }
 }
 
