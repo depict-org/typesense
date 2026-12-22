@@ -2467,6 +2467,61 @@ TEST_F(CollectionVectorTest, KeywordSearchReturnOnlyTextMatchInfo) {
     ASSERT_EQ(1, results["hits"][0].count("text_match_info"));
 }
 
+TEST_F(CollectionVectorTest, GroupedHybridKeepsVectorOnlyNeighbourGroups) {
+    const std::string collection_name = "grouped_hybrid_neighbours";
+    const size_t keyword_groups = 2;
+    const size_t vector_only_groups = 32;
+    const size_t expected_groups = keyword_groups + vector_only_groups;
+    auto schema = R"({
+        "name": "grouped_hybrid_neighbours",
+        "fields": [
+            {"name": "title", "type": "string"},
+            {"name": "family", "type": "string", "facet": true},
+            {"name": "embedding", "type": "float[]", "num_dim": 4}
+        ]
+    })"_json;
+    auto created = collectionManager.create_collection(schema);
+    ASSERT_TRUE(created.ok()) << created.error();
+    auto collection = created.get();
+    for (size_t document_index = 0; document_index < expected_groups; document_index++) {
+        nlohmann::json document = {
+            {"id", std::to_string(document_index)},
+            {"title", document_index < keyword_groups ? "needle" : "other"},
+            {"family", "family-" + std::to_string(document_index)},
+            {"embedding", {1.0, 0.001 * (document_index + 1), 0.0, 0.0}}
+        };
+        ASSERT_TRUE(collection->add(document.dump()).ok());
+    }
+
+    const std::string vector = "embedding:([1,0,0,0], k:100, alpha:0.5, ef:3000)";
+    std::map<std::string, std::string> params = {
+        {"q", "needle"}, {"query_by", "title"}, {"prefix", "false"},
+        {"num_typos", "0"}, {"drop_tokens_threshold", "0"},
+        {"group_by", "family"}, {"group_limit", "1"}, {"per_page", "40"}
+    };
+    auto ungrouped_params = params;
+    ungrouped_params.erase("group_by");
+    ungrouped_params.erase("group_limit");
+    const auto ungrouped = vector_search(collection_name, vector, ungrouped_params);
+    ASSERT_EQ(expected_groups, ungrouped["found"].get<size_t>());
+    ASSERT_EQ(expected_groups, ungrouped["hits"].size());
+    auto vector_params = params;
+    vector_params["q"] = "*";
+    const auto vector_only = vector_search(collection_name, vector, vector_params);
+    ASSERT_EQ(expected_groups, vector_only["grouped_hits"].size());
+
+    // The keyword first pass must not restrict the grouped hybrid union to its two families.
+    const auto hybrid = vector_search(collection_name, vector, params);
+    EXPECT_FALSE(hybrid["search_cutoff"].get<bool>());
+    EXPECT_EQ(expected_groups, hybrid["found"].get<size_t>()) << hybrid.dump();
+    EXPECT_EQ(expected_groups, hybrid["grouped_hits"].size()) << hybrid.dump();
+    std::set<std::string> served_families;
+    for (const auto& group : hybrid["grouped_hits"]) {
+        served_families.insert(group["group_key"][0].get<std::string>());
+    }
+    EXPECT_EQ(expected_groups, served_families.size());
+}
+
 TEST_F(CollectionVectorTest, GroupByWithVectorSearch) {
     nlohmann::json schema = R"({
         "name": "coll1",
