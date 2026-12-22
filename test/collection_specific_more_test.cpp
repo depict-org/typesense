@@ -3143,6 +3143,61 @@ TEST_F(CollectionSpecificMoreTest, StemmingEnglish) {
     ASSERT_EQ(0, no_stem_res.get()["hits"].size());
 }
 
+TEST_F(CollectionSpecificMoreTest, RemovesStemmedArrayPostingsOnUpdateAndDelete) {
+    ASSERT_TRUE(stemmerManager.upsert_stemming_dictionary("removal_dictionary", {
+        R"({"word":"people","root":"person"})",
+        R"({"word":"persons","root":"person"})",
+        R"({"word":"wolves","root":"wolf"})"
+    }).ok());
+
+    const std::vector<nlohmann::json> cases = {
+        {{"locale", "en"}, {"old", "running"}, {"same", "runs"}, {"new", "walking"}},
+        {{"locale", "sv"}, {"old", "hästar"}, {"same", "hästen"}, {"new", "hundar"}},
+        {{"locale", "en"}, {"old", "people"}, {"same", "persons"}, {"new", "wolves"},
+         {"dictionary", "removal_dictionary"}}
+    };
+    for(size_t case_index = 0; case_index < cases.size(); ++case_index) {
+        const auto& sample = cases[case_index];
+        SCOPED_TRACE(sample.dump());
+        const std::string collection_name = "stem_removal_" + std::to_string(case_index);
+        nlohmann::json text_field = {
+            {"name", "words"}, {"type", "string[]"}, {"locale", sample["locale"]},
+            {"stem", true}, {"facet", true}, {"infix", true}, {"optional", true}
+        };
+        if(sample.contains("dictionary")) text_field["stem_dictionary"] = sample["dictionary"];
+        nlohmann::json schema = {
+            {"name", collection_name}, {"fields", nlohmann::json::array({text_field})}
+        };
+        auto created = collectionManager.create_collection(schema);
+        ASSERT_TRUE(created.ok()) << created.error();
+        auto collection = created.get();
+        const auto add = [&](const std::string& identifier, const nlohmann::json& word) {
+            return collection->add(nlohmann::json({
+                {"id", identifier}, {"words", nlohmann::json::array({word})}
+            }).dump(), UPSERT);
+        };
+        ASSERT_TRUE(add("updated", sample["old"]).ok());
+        ASSERT_TRUE(add("survivor", sample["same"]).ok());
+        ASSERT_TRUE(add("deleted", sample["old"]).ok());
+        ASSERT_EQ(3, search_exact_tokens(collection_name, sample["old"], "words")["found"]);
+
+        ASSERT_TRUE(add("updated", sample["new"]).ok());
+        auto old_matches = search_exact_tokens(collection_name, sample["old"], "words");
+        EXPECT_EQ(2, old_matches["found"]);
+        EXPECT_TRUE(find_doc_by_id(old_matches, "updated").is_null());
+        EXPECT_FALSE(find_doc_by_id(old_matches, "survivor").is_null());
+        EXPECT_EQ(1, search_exact_tokens(collection_name, sample["new"], "words")["found"]);
+
+        ASSERT_TRUE(collection->remove("deleted").ok());
+        old_matches = search_exact_tokens(collection_name, sample["old"], "words");
+        EXPECT_EQ(1, old_matches["found"]);
+        EXPECT_FALSE(find_doc_by_id(old_matches, "survivor").is_null());
+        EXPECT_EQ(1, search_exact_tokens(collection_name, sample["new"], "words")["found"]);
+        ASSERT_TRUE(collection->remove("survivor").ok());
+        EXPECT_EQ(0, search_exact_tokens(collection_name, sample["old"], "words")["found"]);
+    }
+}
+
 TEST_F(CollectionSpecificMoreTest, StemmingEnglishWithCaps) {
     nlohmann::json schema = R"({
         "name": "coll1",
