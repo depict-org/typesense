@@ -608,6 +608,10 @@ void Index::validate_and_preprocess(Index *index,
             }
 
             compute_token_offsets_facets(index_rec, search_schema, token_separators, symbols_to_index);
+            if(index_rec.is_update) {
+                index_rec.removal_tokens = prepare_remove_tokens(index_rec.del_doc, search_schema,
+                                                                 symbols_to_index, token_separators);
+            }
 
             int64_t points = 0;
 
@@ -678,7 +682,8 @@ size_t Index::batch_memory_index(Index *index,
         }
 
         if(index_rec.is_update) {
-            index->remove(index_rec.seq_id, index_rec.del_doc, {}, index_rec.is_update, import_timing);
+            index->remove(index_rec.seq_id, index_rec.del_doc, {}, index_rec.is_update, import_timing,
+                          &index_rec.removal_tokens);
         } else if(index_rec.indexed.ok()) {
             num_indexed++;
         }
@@ -7683,7 +7688,7 @@ void Index::remove_facet_token(const field& search_field, spp::sparse_hash_map<s
 }
 
 void Index::remove_field(uint32_t seq_id, nlohmann::json& document, const std::string& field_name,
-                         const bool is_update) {
+                         const bool is_update, const removal_tokens_t& removal_tokens) {
     const auto& search_field_it = search_schema.find(field_name);
     if(search_field_it == search_schema.end()) {
         return;
@@ -7708,8 +7713,7 @@ void Index::remove_field(uint32_t seq_id, nlohmann::json& document, const std::s
 
     // Go through all the field names and find the keys+values so that they can be removed from in-memory index
     if(search_field.type == field_types::STRING_ARRAY || search_field.type == field_types::STRING) {
-        std::vector<std::string> tokens;
-        tokenize_string_field(document, search_field, tokens, symbols_to_index, token_separators);
+        const auto& tokens = removal_tokens.at(field_name);
 
         for(size_t i = 0; i < tokens.size(); i++) {
             const auto& token = tokens[i];
@@ -7884,7 +7888,15 @@ void Index::remove_field(uint32_t seq_id, nlohmann::json& document, const std::s
 
 Option<uint32_t> Index::remove(const uint32_t seq_id, nlohmann::json & document,
                                const std::vector<field>& del_fields, const bool is_update,
-                               import_timing_t* import_timing) {
+                               import_timing_t* import_timing, const removal_tokens_t* removal_tokens) {
+    removal_tokens_t prepared_tokens;
+    if(removal_tokens == nullptr) {
+        // Schema alteration calls remove under the collection's shared lock.
+        std::shared_lock prepare_lock(mutex);
+        prepared_tokens = prepare_remove_tokens(document, search_schema, symbols_to_index,
+                                                token_separators, del_fields);
+        removal_tokens = &prepared_tokens;
+    }
     const auto lock_start_us = import_timing ? request_time_us() : 0;
     std::unique_lock lock(mutex);
     if(import_timing) {
@@ -7905,7 +7917,7 @@ Option<uint32_t> Index::remove(const uint32_t seq_id, nlohmann::json & document,
             }
 
             try {
-                remove_field(seq_id, document, the_field.name, is_update);
+                remove_field(seq_id, document, the_field.name, is_update, *removal_tokens);
             } catch(const std::exception& e) {
                 LOG(WARNING) << "Error while removing field `" << the_field.name << "` from document, message: "
                              << e.what();
@@ -7915,7 +7927,7 @@ Option<uint32_t> Index::remove(const uint32_t seq_id, nlohmann::json & document,
         for(auto it = document.begin(); it != document.end(); ++it) {
             const std::string& field_name = it.key();
             try {
-                remove_field(seq_id, document, field_name, is_update);
+                remove_field(seq_id, document, field_name, is_update, *removal_tokens);
             } catch(const std::exception& e) {
                 LOG(WARNING) << "Error while removing field `" << field_name << "` from document, message: "
                              << e.what();
@@ -7928,6 +7940,32 @@ Option<uint32_t> Index::remove(const uint32_t seq_id, nlohmann::json & document,
     }
 
     return Option<uint32_t>(seq_id);
+}
+
+removal_tokens_t Index::prepare_remove_tokens(nlohmann::json& document,
+                                               const tsl::htrie_map<char, field>& schema,
+                                               const std::vector<char>& symbols_to_index,
+                                               const std::vector<char>& token_separators,
+                                               const std::vector<field>& del_fields) {
+    removal_tokens_t prepared;
+    for(auto& entry: document.items()) {
+        const auto found = schema.find(entry.key());
+        if(found == schema.end() || !found->index || !found->is_string() ||
+           (found->optional && entry.value().is_null())) continue;
+        if(!del_fields.empty() && std::none_of(del_fields.begin(), del_fields.end(),
+               [&](const field& candidate) { return candidate.name == entry.key(); })) continue;
+        try {
+            auto coerced = validator_t::coerce_element(*found, document, entry.value(),
+                                                       "", DIRTY_VALUES::COERCE_OR_REJECT);
+            if(!coerced.ok()) continue; // remove_field retains its existing type-error report.
+            tokenize_string_field(document, *found, prepared[entry.key()], symbols_to_index, token_separators);
+        } catch(const std::exception& error) {
+            prepared.erase(entry.key());
+            LOG(WARNING) << "Error while preparing removal of field `" << entry.key()
+                         << "` from document, message: " << error.what();
+        }
+    }
+    return prepared;
 }
 
 void Index::tokenize_string_field(const nlohmann::json& document, const field& search_field,

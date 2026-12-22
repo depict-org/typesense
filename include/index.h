@@ -285,6 +285,8 @@ struct offsets_facet_hashes_t {
     std::unordered_map<std::string, std::vector<uint32_t>> offsets;
 };
 
+using removal_tokens_t = std::unordered_map<std::string, std::vector<std::string>>;
+
 struct index_record {
     size_t position;                    // position of record in the original request
     uint32_t seq_id;
@@ -302,6 +304,7 @@ struct index_record {
 
     // pre-processed data primed for indexing
     std::unordered_map<std::string, offsets_facet_hashes_t> field_index;
+    removal_tokens_t removal_tokens;
     int64_t points;
 
     Option<bool> indexed;               // indicates if the indexing operation was a success
@@ -827,6 +830,12 @@ public:
                                              const std::vector<char>& local_token_separators,
                                              const std::vector<char>& local_symbols_to_index);
 
+    static removal_tokens_t prepare_remove_tokens(nlohmann::json& document,
+                                                   const tsl::htrie_map<char, field>& schema,
+                                                   const std::vector<char>& symbols_to_index,
+                                                   const std::vector<char>& token_separators,
+                                                   const std::vector<field>& del_fields = {});
+
     static void tokenize_string_field(const nlohmann::json& document,
                                       const field& search_field, std::vector<std::string>& tokens,
                                       const std::vector<char>& symbols_to_index,
@@ -885,11 +894,12 @@ public:
                eval_membership_cache_t* eval_cache = nullptr) const;
 
     void remove_field(uint32_t seq_id, nlohmann::json& document, const std::string& field_name,
-                      const bool is_update);
+                      const bool is_update, const removal_tokens_t& removal_tokens);
 
     Option<uint32_t> remove(const uint32_t seq_id, nlohmann::json & document,
                             const std::vector<field>& del_fields, const bool is_update,
-                            import_timing_t* import_timing = nullptr);
+                            import_timing_t* import_timing = nullptr,
+                            const removal_tokens_t* removal_tokens = nullptr);
 
     static void validate_and_preprocess(Index *index, std::vector<index_record>& iter_batch,
                                           const size_t batch_start_index, const size_t batch_size,
