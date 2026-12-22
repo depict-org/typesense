@@ -173,6 +173,10 @@ public:
 
     bool has_value_index(const std::string& field_name);
 
+    static std::string normalize_facet_value(const std::string& value);
+
+    std::vector<uint32_t> exact_match(const std::string& field_name, const std::vector<std::string>& values) const;
+
     posting_list_t* get_facet_hash_index(const std::string& field_name) const;
 
     //get fhash=>int64 map for stats
