@@ -8219,7 +8219,7 @@ Option<bool> Collection::parse_facet(const std::string& facet_field, std::vector
                     return Option<bool>(400, error);
                 }
                 facet_param_count++;
-            } else if (param_str == "prefix") {
+            } else if (param_str == "prefix" && (i + 1 >= facet_field.size() || facet_field[i + 1] != '[')) {
                 if (!value_prefix.empty() || !search_schema.at(facet_field_name).is_string())
                     return Option<bool>(400, "Facet prefix requires a string field and exactly one non-empty backtick-quoted value.");
                 ++i;
@@ -8348,8 +8348,6 @@ Option<bool> Collection::parse_facet(const std::string& facet_field, std::vector
         i++;
     }
 
-    if (!value_prefix.empty() && facet_field.back() != ')')
-        return Option<bool>(400, "Invalid trailing text after facet prefix parameters.");
     if (paran_open || brace_open || facet_param_count != commaCount) {
         return Option<bool>(400, "Invalid facet format.");
     }
@@ -9418,7 +9416,7 @@ Option<bool> collection_search_args_t::init(std::map<std::string, std::string>& 
             auto find_str_list_it = str_list_values.find(key);
             if(find_str_list_it != str_list_values.end()) {
 
-                if(key == FACET_BY && val.find("prefix") != std::string::npos) {
+                if(key == FACET_BY && val.find('`') != std::string::npos) {
                     bool quoted = false;
                     int depth = 0;
                     size_t start = 0;
@@ -9430,8 +9428,7 @@ Option<bool> collection_search_args_t::init(std::map<std::string, std::string>& 
                         if (!quoted && character == ',' && depth == 0) {
                             auto part = val.substr(start, position - start);
                             StringUtils::trim(part);
-                            if (part.empty()) return Option<bool>(400, "Invalid facet prefix format.");
-                            find_str_list_it->second->push_back(part);
+                            if (!part.empty()) find_str_list_it->second->push_back(part);
                             start = position + 1;
                         }
                         if (depth < 0) return Option<bool>(400, "Invalid facet prefix format.");

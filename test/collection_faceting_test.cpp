@@ -66,13 +66,15 @@ TEST_F(CollectionFacetingTest, FacetValuePrefix) {
             facet_index->check_for_high_cardinality("stock_sizes", 20000);
             ASSERT_FALSE(facet_index->has_value_index("stock_sizes"));
         }
-        for (const std::string strategy : {"top_values", "exhaustive"}) for (bool grouped : {false, true})
+        for (const std::string strategy : {"automatic", "top_values", "exhaustive"}) for (bool grouped : {false, true})
         for (const std::string order : {"", ",sort_by:_alpha:asc"}) {
             SCOPED_TRACE(strategy + (grouped ? " grouped" : " ungrouped") + (dropped ? " dropped" : " indexed"));
-            auto full = search(order.empty() ? "stock_sizes" : "stock_sizes(" + order.substr(1) + ")", strategy, grouped);
+            // Plain value-index counts with filtered pins have a base bug; use exact counts as the oracle.
+            auto full = search(order.empty() ? "stock_sizes" : "stock_sizes(" + order.substr(1) + ")", "exhaustive", grouped);
             ASSERT_TRUE(full.first.ok()) << full.first.error();
             auto prefixed = search("stock_sizes(prefix:`71:`" + order + ")", strategy, grouped);
             ASSERT_TRUE(prefixed.first.ok()) << prefixed.first.error();
+            EXPECT_EQ("stock_sizes", prefixed.second["facet_counts"][0]["field_name"]);
             nlohmann::json expected = nlohmann::json::array();
             for (const auto& count : full.second["facet_counts"][0]["counts"]) {
                 if (count["value"].get<std::string>().compare(0, 3, "71:") == 0) expected.push_back(count);
@@ -101,6 +103,86 @@ TEST_F(CollectionFacetingTest, FacetValuePrefix) {
     auto punctuation = search("stock_sizes(prefix:`71 (a),b:`)", "exhaustive", false);
     ASSERT_TRUE(punctuation.first.ok()) << punctuation.first.error();
     EXPECT_TRUE(punctuation.second["facet_counts"][0]["counts"].empty());
+}
+
+TEST_F(CollectionFacetingTest, PlainFacetPinsKeepWholeStoreCounts) {
+    auto created = collectionManager.create_collection("plain_pins", 1,
+        {field("stock_sizes", field_types::STRING_ARRAY, true)}, "");
+    ASSERT_TRUE(created.ok());
+    auto collection = created.get();
+    for (size_t document = 0; document < 12; ++document) {
+        ASSERT_TRUE(collection->add(nlohmann::json{{"id", std::to_string(document)},
+            {"stock_sizes", {"71:M"}}}.dump()).ok());
+    }
+    for (const std::string strategy : {"automatic", "top_values", "exhaustive"}) {
+        for (const std::string facet : {"stock_sizes", "stock_sizes(sort_by:_alpha:asc)"}) {
+            SCOPED_TRACE(strategy + " " + facet);
+            std::map<std::string, std::string> parameters = {{"collection", "plain_pins"},
+                {"q", "*"}, {"facet_by", facet}, {"facet_strategy", strategy},
+                {"pinned_hits", "1:1,7:2"}, {"enable_analytics", "false"}};
+            nlohmann::json embedded = nlohmann::json::object();
+            std::string response;
+            auto result = collectionManager.do_search(parameters, embedded, response, 0);
+            ASSERT_TRUE(result.ok()) << result.error();
+            EXPECT_EQ(nlohmann::json({{{"value", "71:M"}, {"highlighted", "71:M"}, {"count", 12}}}),
+                      nlohmann::json::parse(response)["facet_counts"][0]["counts"]);
+        }
+    }
+}
+
+TEST_F(CollectionFacetingTest, PrefixWordKeepsExistingFacetSyntax) {
+    auto created = collectionManager.create_collection("prefix_word", 1,
+        {field("color_prefix", field_types::STRING, true), field("color", field_types::STRING, true),
+         field("rank", field_types::INT32, true)}, "");
+    ASSERT_TRUE(created.ok());
+    ASSERT_TRUE(created.get()->add(R"({"id":"0","color_prefix":"x","color":"red","rank":5})").ok());
+    for (const auto& request : std::vector<std::pair<std::string, std::vector<std::string>>>{
+        {"color_prefix,", {"color_prefix"}}, {"color_prefix,,color", {"color_prefix", "color"}},
+        {"rank(prefix:[0,10])", {"rank"}}}) {
+        SCOPED_TRACE(request.first);
+        std::map<std::string, std::string> parameters = {{"collection", "prefix_word"},
+            {"q", "*"}, {"facet_by", request.first}, {"enable_analytics", "false"}};
+        nlohmann::json embedded = nlohmann::json::object();
+        std::string response;
+        auto result = collectionManager.do_search(parameters, embedded, response, 0);
+        ASSERT_TRUE(result.ok()) << result.error();
+        auto facets = nlohmann::json::parse(response)["facet_counts"];
+        ASSERT_EQ(request.second.size(), facets.size());
+        for (size_t position = 0; position < request.second.size(); ++position) {
+            EXPECT_EQ(request.second[position], facets[position]["field_name"]);
+            EXPECT_EQ(1, facets[position]["counts"][0]["count"]);
+        }
+    }
+}
+
+TEST_F(CollectionFacetingTest, FacetValuePrefixKeepsNumericSortOrder) {
+    auto created = collectionManager.create_collection("prefix_sort", 1,
+        {field("stock_sizes", field_types::STRING_ARRAY, true), field("rank", field_types::INT32, true)}, "");
+    ASSERT_TRUE(created.ok());
+    for (const std::string document : {
+        R"({"id":"0","stock_sizes":["71:a"],"rank":9})",
+        R"({"id":"1","stock_sizes":["71:b"],"rank":5})",
+        R"({"id":"2","stock_sizes":["71:c","713:d"],"rank":1})"}) {
+        ASSERT_TRUE(created.get()->add(document).ok());
+    }
+    for (const std::string strategy : {"automatic", "top_values", "exhaustive"}) {
+        for (const std::string facet : {"stock_sizes(prefix:`71:`,sort_by:rank:asc)",
+                                       "stock_sizes(sort_by:rank:asc,prefix:`71:`)"}) {
+            SCOPED_TRACE(strategy + " " + facet);
+            std::map<std::string, std::string> parameters = {{"collection", "prefix_sort"},
+                {"q", "*"}, {"filter_by", "rank:>0"}, {"facet_by", facet},
+                {"facet_strategy", strategy}, {"enable_analytics", "false"}};
+            nlohmann::json embedded = nlohmann::json::object();
+            std::string response;
+            auto result = collectionManager.do_search(parameters, embedded, response, 0);
+            ASSERT_TRUE(result.ok()) << result.error();
+            auto counted = nlohmann::json::parse(response)["facet_counts"][0];
+            EXPECT_EQ("stock_sizes", counted["field_name"]);
+            std::vector<std::string> values;
+            for (const auto& count : counted["counts"]) values.push_back(count["value"]);
+            EXPECT_EQ(std::vector<std::string>({"71:c", "71:b", "71:a"}), values);
+        }
+    }
 }
 
 TEST_F(CollectionFacetingTest, FacetCounts) {
