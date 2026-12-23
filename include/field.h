@@ -817,6 +817,7 @@ struct range_specs_t {
 
 struct facet {
     std::string field_name;
+    std::string value_prefix;
     spp::sparse_hash_map<uint64_t, facet_count_t> result_map;
     spp::sparse_hash_map<std::string, facet_count_t> value_result_map;
 
@@ -888,6 +889,7 @@ struct facet {
 };
 
 struct facet_info_t {
+    std::string value_prefix;
     // facet hash => resolved tokens
     std::unordered_map<uint64_t, std::vector<std::string>> hashes;
     std::vector<std::vector<std::string>> fvalue_searched_tokens;

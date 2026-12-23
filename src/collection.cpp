@@ -1,6 +1,7 @@
 #include "collection.h"
 #include "request_waits.h"
 #include <algorithm>
+#include <cctype>
 
 #include <numeric>
 #include <chrono>
@@ -2648,6 +2649,9 @@ Option<bool> Collection::init_index_search_args(collection_search_args_t& coll_a
 
         std::string&& facet_query_value = simple_facet_query.substr(found_colon_index+1, std::string::npos);
         StringUtils::trim(facet_query_value);
+        for (const auto& facet : facets)
+            if (facet.field_name == facet_query_fname && !facet.value_prefix.empty())
+                return Option<bool>(400, "Facet prefix cannot be combined with facet_query on the same field.");
 
         if(facet_query_value.empty()) {
             // empty facet value, we will treat it as no facet query
@@ -8060,6 +8064,7 @@ Option<bool> Collection::parse_facet(const std::string& facet_field, std::vector
     unsigned facet_param_count = 0;
     unsigned commaCount = 0;
     bool is_wildcard = false;
+    std::string value_prefix;
 
     std::vector<std::tuple<int64_t, int64_t, std::string>> tupVec;
 
@@ -8097,6 +8102,8 @@ Option<bool> Collection::parse_facet(const std::string& facet_field, std::vector
         }
 
         for (auto& ref_facet: ref_facets) {
+            if (!ref_facet.value_prefix.empty())
+                return Option<bool>(400, "Facet prefix is not supported on reference facets.");
             ref_facet.reference_collection_name = ref_collection_name;
             ref_facet.reference_collection_alias_name = ref_alias_collection_name;
             ref_facet.orig_index = facets.size();
@@ -8143,6 +8150,8 @@ Option<bool> Collection::parse_facet(const std::string& facet_field, std::vector
             }
         } else if (facet_field[i] == ')') {
             if (paran_open == true && (facet_param_count == commaCount + 1)) {
+                if (!value_prefix.empty() && i + 1 != facet_field.size())
+                    return Option<bool>(400, "Invalid trailing text after facet prefix parameters.");
                 if (!colon_found && !top_k_found) {
                     return Option<bool>(400, "Invalid facet param `" + param_str + "`.");
                 }
@@ -8209,6 +8218,23 @@ Option<bool> Collection::parse_facet(const std::string& facet_field, std::vector
                     std::string error = "Invalid sort param.";
                     return Option<bool>(400, error);
                 }
+                facet_param_count++;
+            } else if (param_str == "prefix" && (i + 1 >= facet_field.size() || facet_field[i + 1] != '[')) {
+                if (!value_prefix.empty() || !search_schema.at(facet_field_name).is_string())
+                    return Option<bool>(400, "Facet prefix requires a string field and exactly one non-empty backtick-quoted value.");
+                ++i;
+                while (i < facet_field.size() && std::isspace(static_cast<unsigned char>(facet_field[i]))) ++i;
+                if (i == facet_field.size() || facet_field[i++] != '`')
+                    return Option<bool>(400, "Facet prefix must be backtick-quoted.");
+                auto start = i;
+                while (i < facet_field.size() && facet_field[i] != '`') ++i;
+                if (i == facet_field.size() || i == start)
+                    return Option<bool>(400, "Facet prefix must be non-empty and have a closing backtick.");
+                value_prefix = facet_field.substr(start, i++ - start);
+                while (i < facet_field.size() && std::isspace(static_cast<unsigned char>(facet_field[i]))) ++i;
+                if (i == facet_field.size() || (facet_field[i] != ',' && facet_field[i] != ')'))
+                    return Option<bool>(400, "Facet prefix must be followed by a comma or closing parenthesis.");
+                param_str.clear();
                 facet_param_count++;
             } else if (param_str == "top_k") { //top_k param
                 top_k_found = true;
@@ -8361,6 +8387,7 @@ Option<bool> Collection::parse_facet(const std::string& facet_field, std::vector
     } else if (!is_wildcard) { //add other facet types, wildcard facets are already added while parsing
         facets.emplace_back(facet(facet_field_name, facets.size(), top_k, {}, false, sort_alpha,
                                   order, sort_field));
+        facets.back().value_prefix = value_prefix;
     }
 
     return Option<bool>(true);
@@ -9389,7 +9416,25 @@ Option<bool> collection_search_args_t::init(std::map<std::string, std::string>& 
             auto find_str_list_it = str_list_values.find(key);
             if(find_str_list_it != str_list_values.end()) {
 
-                if(key == FACET_BY){
+                if(key == FACET_BY && val.find('`') != std::string::npos) {
+                    bool quoted = false;
+                    int depth = 0;
+                    size_t start = 0;
+                    for (size_t position = 0; position <= val.size(); ++position) {
+                        char character = position < val.size() ? val[position] : ',';
+                        if (character == '`') quoted = !quoted;
+                        if (!quoted && character == '(') ++depth;
+                        if (!quoted && character == ')') --depth;
+                        if (!quoted && character == ',' && depth == 0) {
+                            auto part = val.substr(start, position - start);
+                            StringUtils::trim(part);
+                            if (!part.empty()) find_str_list_it->second->push_back(part);
+                            start = position + 1;
+                        }
+                        if (depth < 0) return Option<bool>(400, "Invalid facet prefix format.");
+                    }
+                    if (quoted || depth) return Option<bool>(400, "Invalid facet prefix format.");
+                } else if(key == FACET_BY){
                     StringUtils::split_facet(val, *find_str_list_it->second);
                 }
                 else if(key == INCLUDE_FIELDS || key == EXCLUDE_FIELDS){
