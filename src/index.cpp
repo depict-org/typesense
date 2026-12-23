@@ -1721,7 +1721,7 @@ Option<bool> Index::do_facets(std::vector<facet>& facets, facet_query_t & facet_
                     }
                 } else { 
                     facet_count_t& facet_count = a_facet.value_result_map[kv.first];
-                    facet_count.count = a_facet.value_prefix.empty() ? kv.second.count : facet_count.count + kv.second.count;
+                    facet_count.count = is_wildcard_no_filter_query && a_facet.value_prefix.empty() ? kv.second.count : facet_count.count + kv.second.count;
                     facet_count.doc_id = kv.second.doc_id;
                 }
 
@@ -6721,7 +6721,7 @@ Option<bool> Index::compute_facet_infos(const std::vector<facet>& facets, facet_
                 // facet_index_type = detect
                 size_t num_facet_values = facet_index_v4->get_facet_count(facet_field.name);
                 facet_infos[findex].use_value_index = (a_facet.sort_field.empty()) &&
-                                                      ( is_wildcard_no_filter_query ||
+                                                      ( a_facet.is_intersected || is_wildcard_no_filter_query ||
                                                         (all_result_ids_len > 1000 && num_facet_values < 250) ||
                                                         (all_result_ids_len > 1000 && all_result_ids_len * 2 > total_docs) ||
                                                         (a_facet.is_sort_by_alpha));
