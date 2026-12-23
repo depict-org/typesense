@@ -185,6 +185,79 @@ TEST_F(CollectionFacetingTest, FacetValuePrefixKeepsNumericSortOrder) {
     }
 }
 
+TEST_F(CollectionFacetingTest, PinnedFacetCountsMatchExhaustive) {
+    auto created = collectionManager.create_collection("pinned_facet_counts", 1,
+        {field("stock_sizes", field_types::STRING_ARRAY, true), field("group", field_types::STRING, true),
+         field("eligible", field_types::BOOL, true), field("price", field_types::FLOAT, true),
+         field("price_integer", field_types::INT32, true),
+         field("price_without_pins", field_types::FLOAT, true, true),
+         field("price_integer_without_pins", field_types::INT32, true, true)}, "");
+    ASSERT_TRUE(created.ok());
+    for (size_t document = 0; document < 3000; ++document) {
+        nlohmann::json tokens = nlohmann::json::array();
+        for (const std::string inventory : {"71:", "713:"}) {
+            for (size_t size = 0; size < 12; ++size) {
+                if ((document * 7 + size * 13 + inventory.size() * 5) % 11 < 3)
+                    tokens.push_back(inventory + "s" + std::to_string(size));
+            }
+        }
+        // Pinned prices sit inside the catalogue range, not at its extrema.
+        const size_t price = document == 1 ? 111 : document == 5 ? 115 : document == 10 ? 117 : 10 + document % 200;
+        nlohmann::json product = {{"id", std::to_string(document)}, {"stock_sizes", tokens},
+            {"group", "g" + std::to_string(document / 2)}, {"eligible", document % 5 != 0},
+            {"price", price + 0.5}, {"price_integer", price}};
+        if (document != 1 && document != 5 && document != 10) {
+            product["price_without_pins"] = price + 0.5;
+            product["price_integer_without_pins"] = price;
+        }
+        ASSERT_TRUE(created.get()->add(product.dump()).ok());
+    }
+    auto search = [&](bool filtered, bool grouped, bool prefix, bool curated, const std::string& strategy) {
+        std::map<std::string, std::string> parameters = {{"collection", "pinned_facet_counts"}, {"q", "*"},
+            {"facet_by", std::string(prefix ? "stock_sizes(prefix:`71:`)" : "stock_sizes")
+                + ",price,price_integer,price_without_pins,price_integer_without_pins"},
+            {"facet_strategy", strategy},
+            {"pinned_hits", "1:1,5:2,10:3"}, {"filter_curated_hits", curated ? "true" : "false"},
+            {"per_page", "1"}, {"max_facet_values", "100"}, {"enable_analytics", "false"}};
+        if (filtered) parameters["filter_by"] = "eligible:=true";
+        if (grouped) { parameters["group_by"] = "group"; parameters["group_limit"] = "1"; }
+        nlohmann::json embedded = nlohmann::json::object();
+        std::string response;
+        auto result = collectionManager.do_search(parameters, embedded, response, 0);
+        return std::make_pair(result, result.ok() ? nlohmann::json::parse(response) : nlohmann::json());
+    };
+    auto countsOf = [](const nlohmann::json& response) {
+        std::map<std::string, size_t> counts;
+        for (const auto& count : response["facet_counts"][0]["counts"])
+            counts[count["value"].get<std::string>()] = count["count"];
+        return counts;
+    };
+    for (bool filtered : {true, false}) for (bool grouped : {false, true})
+    for (bool prefix : {false, true}) for (bool curated : {true, false}) {
+        SCOPED_TRACE(std::string(filtered ? "filtered" : "no filter") + (grouped ? " grouped" : " ungrouped")
+            + (prefix ? " prefix" : " plain") + (curated ? " curated filter" : " outside pins included"));
+        // Pin 1 matches the filter; pins 5 and 10 do not. More than 1,000 matches remain.
+        auto actual = search(filtered, grouped, prefix, curated, "automatic");
+        auto reference = search(filtered, grouped, prefix, curated, "exhaustive");
+        ASSERT_TRUE(actual.first.ok()) << actual.first.error();
+        ASSERT_TRUE(reference.first.ok()) << reference.first.error();
+        EXPECT_GT(actual.second["found"].get<size_t>(), 1000);
+        auto counts = countsOf(actual.second);
+        EXPECT_EQ(countsOf(reference.second), counts);
+        EXPECT_EQ(0, counts.count(""));
+        if (!grouped) EXPECT_EQ(filtered ? 655 : 818, counts["71:s0"]);
+        for (size_t position = 1; position < 5; ++position) {
+            const auto& stats = actual.second["facet_counts"][position]["stats"];
+            const auto& referenceStats = reference.second["facet_counts"][position]["stats"];
+            EXPECT_EQ(referenceStats["min"], stats["min"]);
+            EXPECT_EQ(referenceStats["max"], stats["max"]);
+        }
+        const auto& priceStats = actual.second["facet_counts"][1]["stats"];
+        EXPECT_DOUBLE_EQ(filtered ? 11.5 : 10.5, priceStats["min"].get<double>());
+        EXPECT_DOUBLE_EQ(209.5, priceStats["max"].get<double>());
+    }
+}
+
 TEST_F(CollectionFacetingTest, FacetCounts) {
     Collection *coll_array_fields;
 
