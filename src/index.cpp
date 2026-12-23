@@ -1736,6 +1736,7 @@ Option<bool> Index::do_facets(std::vector<facet>& facets, facet_query_t & facet_
                 if(numerical_index_it != numerical_index.end()) {
                     auto min_max_pair = numerical_index_it->second->get_min_max(result_ids,
                                                                                 results_size);
+                    if(min_max_pair.first > min_max_pair.second) continue;
                     if(facet_field.is_float()) {
                         a_facet.stats.fvmin = std::min<double>(a_facet.stats.fvmin, int64_t_to_float(min_max_pair.first));
                         a_facet.stats.fvmax = std::max<double>(a_facet.stats.fvmax, int64_t_to_float(min_max_pair.second));

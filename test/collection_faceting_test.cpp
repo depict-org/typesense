@@ -189,7 +189,9 @@ TEST_F(CollectionFacetingTest, PinnedFacetCountsMatchExhaustive) {
     auto created = collectionManager.create_collection("pinned_facet_counts", 1,
         {field("stock_sizes", field_types::STRING_ARRAY, true), field("group", field_types::STRING, true),
          field("eligible", field_types::BOOL, true), field("price", field_types::FLOAT, true),
-         field("price_integer", field_types::INT32, true)}, "");
+         field("price_integer", field_types::INT32, true),
+         field("price_without_pins", field_types::FLOAT, true, true),
+         field("price_integer_without_pins", field_types::INT32, true, true)}, "");
     ASSERT_TRUE(created.ok());
     for (size_t document = 0; document < 3000; ++document) {
         nlohmann::json tokens = nlohmann::json::array();
@@ -201,13 +203,19 @@ TEST_F(CollectionFacetingTest, PinnedFacetCountsMatchExhaustive) {
         }
         // Pinned prices sit inside the catalogue range, not at its extrema.
         const size_t price = document == 1 ? 111 : document == 5 ? 115 : document == 10 ? 117 : 10 + document % 200;
-        ASSERT_TRUE(created.get()->add(nlohmann::json{{"id", std::to_string(document)},
-            {"stock_sizes", tokens}, {"group", "g" + std::to_string(document / 2)},
-            {"eligible", document % 5 != 0}, {"price", price + 0.5}, {"price_integer", price}}.dump()).ok());
+        nlohmann::json product = {{"id", std::to_string(document)}, {"stock_sizes", tokens},
+            {"group", "g" + std::to_string(document / 2)}, {"eligible", document % 5 != 0},
+            {"price", price + 0.5}, {"price_integer", price}};
+        if (document != 1 && document != 5 && document != 10) {
+            product["price_without_pins"] = price + 0.5;
+            product["price_integer_without_pins"] = price;
+        }
+        ASSERT_TRUE(created.get()->add(product.dump()).ok());
     }
     auto search = [&](bool filtered, bool grouped, bool prefix, bool curated, const std::string& strategy) {
         std::map<std::string, std::string> parameters = {{"collection", "pinned_facet_counts"}, {"q", "*"},
-            {"facet_by", std::string(prefix ? "stock_sizes(prefix:`71:`)" : "stock_sizes") + ",price,price_integer"},
+            {"facet_by", std::string(prefix ? "stock_sizes(prefix:`71:`)" : "stock_sizes")
+                + ",price,price_integer,price_without_pins,price_integer_without_pins"},
             {"facet_strategy", strategy},
             {"pinned_hits", "1:1,5:2,10:3"}, {"filter_curated_hits", curated ? "true" : "false"},
             {"per_page", "1"}, {"max_facet_values", "100"}, {"enable_analytics", "false"}};
@@ -238,7 +246,7 @@ TEST_F(CollectionFacetingTest, PinnedFacetCountsMatchExhaustive) {
         EXPECT_EQ(countsOf(reference.second), counts);
         EXPECT_EQ(0, counts.count(""));
         if (!grouped) EXPECT_EQ(filtered ? 655 : 818, counts["71:s0"]);
-        for (size_t position = 1; position < 3; ++position) {
+        for (size_t position = 1; position < 5; ++position) {
             const auto& stats = actual.second["facet_counts"][position]["stats"];
             const auto& referenceStats = reference.second["facet_counts"][position]["stats"];
             EXPECT_EQ(referenceStats["min"], stats["min"]);
