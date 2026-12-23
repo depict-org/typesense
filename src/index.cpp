@@ -1632,6 +1632,7 @@ Option<bool> Index::do_facets(std::vector<facet>& facets, facet_query_t & facet_
     // assumed that facet fields have already been validated upstream
     for(auto& a_facet : facets) {
         auto findex = a_facet.orig_index;
+        a_facet.value_prefix = facet_infos[findex].value_prefix;
         if (!a_facet.reference_collection_name.empty()) {
             auto const& ref_collection_name = a_facet.reference_collection_name;
             if (reference_facet_ids == nullptr || reference_facet_ids->count(ref_collection_name) == 0 ||
@@ -1720,7 +1721,7 @@ Option<bool> Index::do_facets(std::vector<facet>& facets, facet_query_t & facet_
                     }
                 } else { 
                     facet_count_t& facet_count = a_facet.value_result_map[kv.first];
-                    facet_count.count = kv.second.count;
+                    facet_count.count = a_facet.value_prefix.empty() ? kv.second.count : facet_count.count + kv.second.count;
                     facet_count.doc_id = kv.second.doc_id;
                 }
 
@@ -1766,7 +1767,7 @@ Option<bool> Index::do_facets(std::vector<facet>& facets, facet_query_t & facet_
 
             for(size_t i = 0; i < results_size; i++) {
                 // if sampling is enabled, we will skip a portion of the results to speed up things
-                if(estimate_facets) {
+                if(estimate_facets && a_facet.value_prefix.empty()) {
                     if(i % facet_sample_mod_value != 0) {
                         continue;
                     }
@@ -1807,6 +1808,7 @@ Option<bool> Index::do_facets(std::vector<facet>& facets, facet_query_t & facet_
 
                 for(size_t j = 0; j < facet_hashes.size(); j++) {
                     const auto& fhash = facet_hashes[j];
+                    if (!facet_infos[findex].value_prefix.empty() && fquery_hashes.count(fhash) == 0) continue;
 
                     // explicitly check for value of facet_hashes to avoid set lookup/insert for non-array faceting
                     if(facet_hashes.size() > 1) {
@@ -4720,14 +4722,14 @@ Option<bool> Index::search(std::vector<query_tokens_t>& field_query_tokens, cons
                     facet_kv.second.count = acc_facet.hash_groups[facet_kv.first].size();
                 }
 
-                if(estimate_facets) {
+                if(estimate_facets && acc_facet.value_prefix.empty()) {
                     facet_kv.second.count = size_t(double(facet_kv.second.count) * (100.0f / facet_sample_percent));
                 }
             }
 
             // value_result_map already contains the scaled counts
 
-            if(estimate_facets) {
+            if(estimate_facets && acc_facet.value_prefix.empty()) {
                 acc_facet.sampled = true;
             }
         }
@@ -4766,12 +4768,12 @@ Option<bool> Index::search(std::vector<query_tokens_t>& field_query_tokens, cons
             for (auto &facet_kv: acc_facet.result_map) {
                 facet_kv.second.count = acc_facet.hash_groups[facet_kv.first].size();
 
-                if (estimate_facets) {
+                if (estimate_facets && acc_facet.value_prefix.empty()) {
                     facet_kv.second.count = size_t(double(facet_kv.second.count) * (100.0f / facet_sample_percent));
                 }
             }
 
-            if (estimate_facets) {
+            if (estimate_facets && acc_facet.value_prefix.empty()) {
                 acc_facet.sampled = true;
             }
         }
@@ -6728,6 +6730,15 @@ Option<bool> Index::compute_facet_infos(const std::vector<facet>& facets, facet_
             facet_infos[findex].use_value_index = false;
         }
 
+        if (!a_facet.value_prefix.empty()) {
+            facet_infos[findex].value_prefix = a_facet.value_prefix;
+            facet_infos[findex].use_value_index = facet_value_index_exists && group_limit == 0 && a_facet.sort_field.empty();
+            if (!facet_infos[findex].use_value_index) {
+                for (auto facet_id : facet_index_v4->prefix_ids(a_facet.field_name, a_facet.value_prefix)) {
+                    facet_infos[findex].hashes.emplace(facet_id, std::vector<std::string>{});
+                }
+            }
+        }
         if(a_facet.field_name == facet_query.field_name && !facet_query.query.empty()) {
             facet_infos[findex].use_facet_query = true;
 
