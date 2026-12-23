@@ -4205,6 +4205,48 @@ TEST_F(CollectionSortingTest, EvalSumAddsEveryMatchingExpression) {
     collectionManager.drop_collection("eval_sum");
 }
 
+TEST_F(CollectionSortingTest, EvalSumKeepsScoresAcrossGapsInCandidateIds) {
+    auto schema = R"({
+        "name": "eval_sum_cursor",
+        "fields": [
+            {"name": "rank", "type": "int32"},
+            {"name": "eligible", "type": "bool"},
+            {"name": "dense", "type": "bool"},
+            {"name": "sparse", "type": "bool"},
+            {"name": "buried", "type": "bool"}
+        ]
+    })"_json;
+    auto* coll = collectionManager.create_collection(schema).get();
+    std::vector<std::pair<int64_t, uint32_t>> expected;
+    for (uint32_t rank = 0; rank < 300; ++rank) {
+        const bool eligible = rank % 3 != 0 && (rank < 96 || rank >= 128);
+        // Filling the filtered gap makes the next dense match land exactly on a gallop probe.
+        const bool dense = rank % 5 != 0 || (rank >= 96 && rank < 128);
+        const bool sparse = rank % 37 == 0, buried = rank % 7 == 0;
+        const nlohmann::json doc = {{"id", std::to_string(rank)}, {"rank", rank}, {"eligible", eligible},
+                                    {"dense", dense}, {"sparse", sparse}, {"buried", buried}};
+        ASSERT_TRUE(coll->add(doc.dump()).ok());
+        if (eligible) expected.emplace_back((buried ? 9 : 0) - (dense ? 5 : 0) - (sparse ? 13 : 0), rank);
+    }
+    const std::string sort = "_eval([(dense:true):5, (sparse:true):13, (buried:true):-9], mode: sum):desc,rank:asc";
+
+    std::map<std::string, std::string> params = {
+        {"collection", "eval_sum_cursor"}, {"q", "*"}, {"filter_by", "eligible:true"},
+        {"sort_by", sort}, {"per_page", std::to_string(expected.size())}
+    };
+    nlohmann::json embedded_params;
+    std::string response;
+    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    ASSERT_TRUE(collectionManager.do_search(params, embedded_params, response, now).ok());
+    const auto hits = nlohmann::json::parse(response).at("hits");
+    std::sort(expected.begin(), expected.end());
+    ASSERT_EQ(expected.size(), hits.size());
+    for (size_t position = 0; position < hits.size(); ++position) {
+        ASSERT_EQ(expected[position].second, hits[position]["document"]["rank"].get<uint32_t>());
+    }
+}
+
 TEST_F(CollectionSortingTest, EvalSumSaturatesInsteadOfOverflowing) {
     auto schema = R"({
         "name": "eval_sum_overflow",
