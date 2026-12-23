@@ -1,16 +1,26 @@
 #include <gtest/gtest.h>
 #include <rocksdb/metadata.h>
+#include <chrono>
+#include <shared_mutex>
+#include <sparsepp.h>
 #include <string>
 #include <vector>
 #include <fstream>
-#include <collection_manager.h>
+#include <future>
+#include <random>
 #include "analytics_manager.h"
 #include "string_utils.h"
 #include "collection.h"
+#include "auth_manager.h"
+#include "batched_indexer.h"
 #include "synonym_index.h"
 #include "synonym_index_manager.h"
 #include "curation_index_manager.h"
 #include "search_analytics.h"
+
+#define private public
+#include "collection_manager.h"
+#undef private
 
 class CollectionManagerTest : public ::testing::Test {
 protected:
@@ -93,6 +103,51 @@ protected:
         Config::get_instance().set_enable_search_analytics(false);
     }
 };
+
+TEST_F(CollectionManagerTest, AlterStatusAllowsConcurrentManagerReaders) {
+    std::shared_lock manager_lock(collectionManager.mutex);
+    auto status = std::async(std::launch::async, [this] {
+        return collectionManager.get_collection_alter_status();
+    });
+
+    EXPECT_EQ(status.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    manager_lock.unlock();
+    ASSERT_TRUE(status.get().ok());
+}
+
+TEST_F(CollectionManagerTest, DropCompactionLetsWritesAndAliasSwapsFinish) {
+    // PauseBackgroundWork holds the drop's flush in progress on purpose; writers and alias swaps must still finish.
+    auto dropped = collectionManager.create_collection("dropped", 1, {field("title", field_types::STRING, false)});
+    ASSERT_TRUE(dropped.ok());
+    const auto begin = std::to_string(dropped.get()->get_collection_id()) + "_", end = std::to_string(dropped.get()->get_collection_id()) + "`";
+    std::mt19937 random(42);
+    std::string value(65536, '\0');
+    for(size_t index = 0; index < 128; ++index) {
+        for(auto& byte : value) { byte = static_cast<char>(random()); }
+        ASSERT_TRUE(store->insert(begin + std::to_string(index), value));
+    }
+    ASSERT_TRUE(store->flush().ok());
+    auto db = store->_get_db_unsafe();
+    ASSERT_TRUE(db->PauseBackgroundWork().ok());
+    auto drop = std::async(std::launch::async, [&] { return collectionManager.drop_collection("dropped", true, true); });
+    auto wait_until = [](auto predicate, int seconds) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        while(!predicate() && std::chrono::steady_clock::now() < deadline) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+        return predicate();
+    };
+    EXPECT_TRUE(wait_until([&] { uint64_t count = 0; return db->GetIntProperty("rocksdb.num-immutable-mem-table", &count) && count >= 1; }, 5));
+    auto cleanup = std::async(std::launch::async, [&] { return store->delete_range("other_", "other`"); });
+    auto swap = std::async(std::launch::async, [&] { return collectionManager.upsert_symlink("swap", "collection1"); });
+    EXPECT_EQ(std::future_status::ready, drop.wait_for(std::chrono::seconds(5)));
+    EXPECT_EQ(std::future_status::ready, cleanup.wait_for(std::chrono::seconds(5)));
+    EXPECT_EQ(std::future_status::ready, swap.wait_for(std::chrono::seconds(5)));
+    EXPECT_EQ(StoreStatus::NOT_FOUND, store->get(begin + "0", value));
+    EXPECT_TRUE(db->ContinueBackgroundWork().ok());
+    EXPECT_TRUE(drop.get().ok());
+    EXPECT_TRUE(cleanup.get().ok());
+    EXPECT_TRUE(swap.get().ok());
+    EXPECT_TRUE(wait_until([&] { auto bytes = store->get_approximate_range_size(begin, end); return bytes.ok() && bytes.get() == 0; }, 30));
+}
 
 TEST_F(CollectionManagerTest, CompactDroppedAbortsWhenSnapshotLoadsMidPass) {
     const auto snapshot_path = store->get_state_dir_path() + "_reload_snapshot";

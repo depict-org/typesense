@@ -47,7 +47,87 @@ protected:
         collectionManager.dispose();
         delete store;
     }
+
+    nlohmann::json search_exact_tokens(const std::string& collection, const std::string& query,
+                                       const std::string& query_by) {
+        std::map<std::string, std::string> params = {
+            {"collection", collection}, {"q", query}, {"query_by", query_by},
+            {"num_typos", "0"}, {"prefix", "false"}, {"drop_tokens_threshold", "0"},
+            {"split_join_tokens", "off"}
+        };
+        nlohmann::json embedded_params;
+        std::string response;
+        const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        auto result = collectionManager.do_search(params, embedded_params, response, now);
+        EXPECT_TRUE(result.ok()) << result.error();
+        return result.ok() ? nlohmann::json::parse(response) : nlohmann::json{};
+    }
+
+    void add_mixed_tokeniser_collection() {
+        auto schema = R"({
+            "name": "mixed",
+            "symbols_to_index": ["-"],
+            "fields": [
+                {"name": "title", "type": "string", "locale": "nl", "stem": true},
+                {"name": "skus", "type": "string[]"}
+            ]
+        })"_json;
+        auto created = collectionManager.create_collection(schema);
+        ASSERT_TRUE(created.ok()) << created.error();
+        ASSERT_TRUE(created.get()->add(
+            R"({"id":"code","title":"lamp","skus":["14639-01-3280"]})").ok());
+    }
 };
+
+TEST_F(CollectionSpecificMoreTest, PerFieldQueryTokensHyphenatedSku) {
+    ASSERT_NO_FATAL_FAILURE(add_mixed_tokeniser_collection());
+    auto results = search_exact_tokens("mixed", "14639-01-3280", "title,skus");
+
+    ASSERT_EQ(1, results["found"]);
+    ASSERT_EQ("code", results["hits"][0]["document"]["id"]);
+    ASSERT_EQ(0, results["hits"][0]["text_match_info"]["num_tokens_dropped"]);
+}
+
+TEST_F(CollectionSpecificMoreTest, PerFieldQueryTokensStemmedTitle) {
+    auto schema = R"({
+        "name": "stemmed",
+        "fields": [
+            {"name": "sku", "type": "string"},
+            {"name": "title", "type": "string", "stem": true}
+        ]
+    })"_json;
+    auto created = collectionManager.create_collection(schema);
+    ASSERT_TRUE(created.ok()) << created.error();
+    ASSERT_TRUE(created.get()->add(R"({"id":"glasses","sku":"SLG123","title":"sunglasses"})").ok());
+    auto& synonym_manager = SynonymIndexManager::get_instance();
+    ASSERT_TRUE(synonym_manager.add_synonym_index("longer_synonym").ok());
+    ASSERT_TRUE(synonym_manager.upsert_synonym_item("longer_synonym",
+        R"({"id":"sunglasses","root":"sunglasses","synonyms":["sun glasses"]})"_json).ok());
+    ASSERT_TRUE(created.get()->set_synonym_sets({"longer_synonym"}).ok());
+    auto results = search_exact_tokens("stemmed", "sunglasses", "sku,title");
+
+    ASSERT_EQ(1, results["found"]);
+    ASSERT_EQ("glasses", results["hits"][0]["document"]["id"]);
+    ASSERT_EQ(2, results["hits"][0]["text_match_info"]["tokens_matched"]);
+}
+
+TEST_F(CollectionSpecificMoreTest, PerFieldQueryTokensExtraPassCount) {
+    ASSERT_NO_FATAL_FAILURE(add_mixed_tokeniser_collection());
+    auto same = collectionManager.create_collection(
+        "same", 1, {field("title", field_types::STRING, false), field("description", field_types::STRING, false)});
+    ASSERT_TRUE(same.ok()) << same.error();
+    ASSERT_TRUE(same.get()->add(R"({"title":"lamp","description":"lamp"})").ok());
+    testing_per_field_query_passes = 0;
+
+    EXPECT_EQ(1, search_exact_tokens("same", "lamp", "title,description")["found"]);
+    EXPECT_EQ(0, testing_per_field_query_passes);
+    EXPECT_EQ(1, search_exact_tokens("mixed", "lamp", "title,skus")["found"]);
+    EXPECT_EQ(0, testing_per_field_query_passes);
+
+    search_exact_tokens("mixed", "14639-01-3280", "title,skus");
+    EXPECT_EQ(1, testing_per_field_query_passes);
+}
 
 TEST_F(CollectionSpecificMoreTest, QueryLongerThanMaxQueryLengthIsRejected) {
     // Paris P1 2026-11-19: reject pasted text before tokenization, counting UTF-8 code points.
@@ -3063,6 +3143,61 @@ TEST_F(CollectionSpecificMoreTest, StemmingEnglish) {
     ASSERT_EQ(0, no_stem_res.get()["hits"].size());
 }
 
+TEST_F(CollectionSpecificMoreTest, RemovesStemmedArrayPostingsOnUpdateAndDelete) {
+    ASSERT_TRUE(stemmerManager.upsert_stemming_dictionary("removal_dictionary", {
+        R"({"word":"people","root":"person"})",
+        R"({"word":"persons","root":"person"})",
+        R"({"word":"wolves","root":"wolf"})"
+    }).ok());
+
+    const std::vector<nlohmann::json> cases = {
+        {{"locale", "en"}, {"old", "running"}, {"same", "runs"}, {"new", "walking"}},
+        {{"locale", "sv"}, {"old", "hästar"}, {"same", "hästen"}, {"new", "hundar"}},
+        {{"locale", "en"}, {"old", "people"}, {"same", "persons"}, {"new", "wolves"},
+         {"dictionary", "removal_dictionary"}}
+    };
+    for(size_t case_index = 0; case_index < cases.size(); ++case_index) {
+        const auto& sample = cases[case_index];
+        SCOPED_TRACE(sample.dump());
+        const std::string collection_name = "stem_removal_" + std::to_string(case_index);
+        nlohmann::json text_field = {
+            {"name", "words"}, {"type", "string[]"}, {"locale", sample["locale"]},
+            {"stem", true}, {"facet", true}, {"infix", true}, {"optional", true}
+        };
+        if(sample.contains("dictionary")) text_field["stem_dictionary"] = sample["dictionary"];
+        nlohmann::json schema = {
+            {"name", collection_name}, {"fields", nlohmann::json::array({text_field})}
+        };
+        auto created = collectionManager.create_collection(schema);
+        ASSERT_TRUE(created.ok()) << created.error();
+        auto collection = created.get();
+        const auto add = [&](const std::string& identifier, const nlohmann::json& word) {
+            return collection->add(nlohmann::json({
+                {"id", identifier}, {"words", nlohmann::json::array({word})}
+            }).dump(), UPSERT);
+        };
+        ASSERT_TRUE(add("updated", sample["old"]).ok());
+        ASSERT_TRUE(add("survivor", sample["same"]).ok());
+        ASSERT_TRUE(add("deleted", sample["old"]).ok());
+        ASSERT_EQ(3, search_exact_tokens(collection_name, sample["old"], "words")["found"]);
+
+        ASSERT_TRUE(add("updated", sample["new"]).ok());
+        auto old_matches = search_exact_tokens(collection_name, sample["old"], "words");
+        EXPECT_EQ(2, old_matches["found"]);
+        EXPECT_TRUE(find_doc_by_id(old_matches, "updated").is_null());
+        EXPECT_FALSE(find_doc_by_id(old_matches, "survivor").is_null());
+        EXPECT_EQ(1, search_exact_tokens(collection_name, sample["new"], "words")["found"]);
+
+        ASSERT_TRUE(collection->remove("deleted").ok());
+        old_matches = search_exact_tokens(collection_name, sample["old"], "words");
+        EXPECT_EQ(1, old_matches["found"]);
+        EXPECT_FALSE(find_doc_by_id(old_matches, "survivor").is_null());
+        EXPECT_EQ(1, search_exact_tokens(collection_name, sample["new"], "words")["found"]);
+        ASSERT_TRUE(collection->remove("survivor").ok());
+        EXPECT_EQ(0, search_exact_tokens(collection_name, sample["old"], "words")["found"]);
+    }
+}
+
 TEST_F(CollectionSpecificMoreTest, StemmingEnglishWithCaps) {
     nlohmann::json schema = R"({
         "name": "coll1",
@@ -4394,4 +4529,62 @@ TEST_F(CollectionSpecificMoreTest, NestedFieldSingleTokenSnippetTruncation) {
         << " chars. This indicates the bug where full text is included.";
     
     collectionManager.drop_collection("coll1");
+}
+
+static nlohmann::json search_stored_hits(std::map<std::string, std::string> params) {
+    nlohmann::json embedded;
+    std::string response;
+    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    auto searched = CollectionManager::do_search(params, embedded, response, now);
+    EXPECT_TRUE(searched.ok()) << searched.error();
+    return searched.ok() ? nlohmann::json::parse(response) : nlohmann::json::object();
+}
+
+TEST_F(CollectionSpecificMoreTest, StoredHitProjectionMatchesFullRead) {
+    auto schema = R"({"name":"projected","fields":[
+        {"name":"title","type":"string"},{"name":"brand","type":"string","facet":true}
+    ]})"_json;
+    auto created = collectionManager.create_collection(schema);
+    ASSERT_TRUE(created.ok()) << created.error();
+    auto* collection = created.get();
+    ASSERT_TRUE(collection->add(R"({"id":"p1","title":"Red shoe","brand":"Studio","sto":1,
+        "stock":{"meta":-1.25e+2,"other":2},"stock_sizes":[{"name":"M"}],
+        "variants":"[{\"sku\":\"café \\\"M\\\" \\\\\",\"size\":3}]","embedding":[0.5,-0.25]})").ok());
+
+    for(const std::string fields: {"id", "id,variants,stock.meta,stock_sizes", "id,sto"}) {
+        const std::string exclude = fields == "id,sto" ? "embedding" : "";
+        const auto result = search_stored_hits({
+            {"collection", "projected"}, {"q", "shoe"}, {"query_by", "title"}, {"group_by", "brand"},
+            {"group_limit", "1"}, {"highlight_fields", "title"}, {"include_fields", fields}, {"exclude_fields", exclude}
+        });
+        const auto& group = result.at("grouped_hits").at(0);
+        const auto& hit = group.at("hits").at(0);
+        ASSERT_EQ("Studio", group.at("group_key").at(0));
+        ASSERT_EQ("Red <mark>shoe</mark>", hit.at("highlight").at("title").at("snippet"));
+
+        nlohmann::json document;
+        ASSERT_TRUE(collection->get_document_from_store(uint32_t{0}, document).ok());
+        std::vector<std::string> include;
+        StringUtils::split(fields, include, ",");
+        const tsl::htrie_set<char> included(include.begin(), include.end());
+        ASSERT_TRUE(Collection::prune_doc(document, included, exclude.empty() ?
+            tsl::htrie_set<char>{} : tsl::htrie_set<char>{"embedding"}).ok());
+        ASSERT_EQ(document.dump(), hit.at("document").dump());
+    }
+}
+
+TEST_F(CollectionSpecificMoreTest, StoredHitProjectionFallsBackOnUnterminatedString) {
+    auto schema = R"({"name":"malformed","fields":[{"name":"title","type":"string"}]})"_json;
+    auto created = collectionManager.create_collection(schema);
+    ASSERT_TRUE(created.ok()) << created.error();
+    auto* collection = created.get();
+    ASSERT_TRUE(collection->add(R"({"id":"p1","title":"shoe"})").ok());
+    const auto store_key = collection->get_seq_id_collection_prefix() + "_" + StringUtils::serialize_uint32_t(0);
+    ASSERT_TRUE(store->insert(store_key, R"({"id":"p1","title":"shoe","skipped":{"value":"unfinished}})"));
+    for(const std::string fields: {"", "id"}) {
+        const auto result = search_stored_hits({{"collection", "malformed"}, {"q", "*"}, {"include_fields", fields}});
+        ASSERT_EQ(1, result.at("found"));
+        ASSERT_TRUE(result.at("hits").empty());
+    }
 }

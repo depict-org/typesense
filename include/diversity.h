@@ -5,12 +5,6 @@
 #include "field.h"
 #include "facet_index.h"
 
-struct Hasher32 {
-    // Helps to spread the hash key and is used for sort index.
-    // see: https://github.com/greg7mdp/sparsepp/issues/21#issuecomment-270816275
-    size_t operator()(uint32_t k) const { return (k ^ 2166136261U)  * 16777619UL; }
-};
-
 struct diversity_t {
     static constexpr float DEFAULT_LAMDA_VALUE = 0.5;
 

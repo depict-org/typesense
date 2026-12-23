@@ -2,6 +2,61 @@
 #include <tokenizer.h>
 #include "string_utils.h"
 #include "array_utils.h"
+#include <algorithm>
+#include <unicode/unistr.h>
+#include <unicode/utf8.h>
+
+std::string facet_index_t::normalize_facet_value(const std::string& value) {
+    std::string normalized = value.substr(0, MAX_FACET_VAL_LEN);
+    StringUtils::trim(normalized);
+    // Keep an incomplete UTF-8 tail from the facet's byte cut literal, rather than merging replacement characters.
+    int32_t complete_bytes = normalized.size();
+    U8_TRUNCATE_IF_INCOMPLETE(normalized.data(), 0, complete_bytes);
+    std::string folded;
+    icu::UnicodeString::fromUTF8(normalized.substr(0, complete_bytes)).foldCase().toUTF8String(folded);
+    return folded + normalized.substr(complete_bytes);
+}
+
+std::vector<uint32_t> facet_index_t::exact_match(const std::string& field_name,
+                                                const std::vector<std::string>& values) const {
+    std::vector<uint32_t> matches;
+    const auto found_field = facet_field_map.find(field_name);
+    if (found_field == facet_field_map.end()) {
+        return matches;
+    }
+    std::unordered_set<std::string> wanted;
+    for (const auto& value: values) {
+        wanted.insert(normalize_facet_value(value));
+    }
+    const auto& facet_index = found_field->second;
+    if (facet_index.has_value_index) {
+        for (const auto& entry: facet_index.fvalue_seq_ids) {
+            if (wanted.count(normalize_facet_value(entry.first))) {
+                auto ids = entry.second.seq_ids;
+                ids_t::uncompress(ids, matches);
+            }
+        }
+    } else {
+        std::unordered_set<uint32_t> matching_facets;
+        for (const auto& entry: facet_index.fid_fvalues) {
+            if (wanted.count(normalize_facet_value(entry.second))) {
+                matching_facets.insert(entry.first);
+            }
+        }
+        for (auto iterator = facet_index.seq_id_hashes->new_iterator(); iterator.valid(); iterator.next()) {
+            std::vector<uint32_t> facet_ids;
+            posting_list_t::get_offsets(iterator, facet_ids);
+            if (std::any_of(facet_ids.begin(), facet_ids.end(), [&](uint32_t facet_id) {
+                    return matching_facets.count(facet_id) != 0;
+                })) {
+                matches.push_back(iterator.id());
+            }
+        }
+    }
+    std::sort(matches.begin(), matches.end());
+    matches.erase(std::unique(matches.begin(), matches.end()), matches.end());
+    return matches;
+}
 
 void facet_index_t::initialize(const std::string& field) {
     const auto facet_field_map_it = facet_field_map.find(field);

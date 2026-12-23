@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <sstream>
+#include <string_view>
 #include <match_score.h>
 #include <string_utils.h>
 #include <art.h>
@@ -1445,21 +1446,34 @@ Option<bool> Collection::validate_and_standardize_sort_fields(const std::vector<
             sort_field_std.eval.filter_trees = new filter_node_t*[count]{nullptr};
             sort_field_std.eval_expressions = _sort_field.eval_expressions;
             sort_field_std.eval.scores = _sort_field.eval.scores;
+            sort_field_std.eval.score_fields = _sort_field.eval.score_fields;
             sort_field_std.eval.mode = _sort_field.eval.mode;
             sort_field_std.type = sort_by::eval_expression;
             auto doc_id_prefix = std::to_string(collection_id) + "_" + DOC_ID_PREFIX + "_";
 
-            for (uint32_t j = 0; j < count; j++) {
-                auto const& filter_exp = _sort_field.eval_expressions[j];
+            for (size_t expression_index = 0; expression_index < count; expression_index++) {
+                auto const& filter_exp = _sort_field.eval_expressions[expression_index];
                 if (filter_exp.empty()) {
                     return Option<bool>(400, "The eval expression in sort_by is empty.");
                 }
 
                 Option<bool> parse_filter_op = filter::parse_filter_query(filter_exp, search_schema,
-                                                                          store, doc_id_prefix, sort_field_std.eval.filter_trees[j],
+                                                                          store, doc_id_prefix,
+                                                                          sort_field_std.eval.filter_trees[expression_index],
                                                                           validate_field_names);
                 if (!parse_filter_op.ok()) {
                     return Option<bool>(parse_filter_op.code(), "Error parsing eval expression in sort_by clause.");
+                }
+
+                const auto& score_fields = sort_field_std.eval.score_fields;
+                if (!score_fields.empty() && !score_fields[expression_index].empty()) {
+                    const auto& score_field = score_fields[expression_index];
+                    const auto schema_field = search_schema.find(score_field);
+                    if (schema_field == search_schema.end() || !schema_field->sort ||
+                        (schema_field->type != field_types::INT32 && schema_field->type != field_types::INT64)) {
+                        return Option<bool>(400, "The `_eval` term `" + score_field +
+                                                  "` must name an int32 or int64 field with `sort: true`.");
+                    }
                 }
             }
 
@@ -2801,7 +2815,7 @@ Option<bool> Collection::init_index_search_args(collection_search_args_t& coll_a
         }
     } else {
         field_query_tokens.emplace_back(query_tokens_t{});
-        auto most_weighted_field = search_schema.at(weighted_search_fields[0].name);
+        const auto& most_weighted_field = search_schema.at(weighted_search_fields[0].name);
         const std::string & field_locale = most_weighted_field.locale;
 
         parse_search_query(query, q_include_tokens, q_unstemmed_tokens,
@@ -2812,6 +2826,7 @@ Option<bool> Collection::init_index_search_args(collection_search_args_t& coll_a
 
         // process filter curations first, before synonyms (order is important)
 
+        const auto original_token_count = q_include_tokens.size();
         // included_ids, excluded_ids
         process_filter_sort_curations(filter_sort_curations, q_include_tokens, token_order, filter_tree_root_guard,
                                  included_ids, excluded_ids, curation_metadata, curated_sort_by, enable_typos_for_numerical_tokens,
@@ -2836,9 +2851,41 @@ Option<bool> Collection::init_index_search_args(collection_search_args_t& coll_a
             }
         }
 
+        const auto tokenizer_key = [&](const field& search_field) {
+            return std::tie(search_field.locale, search_field.stem, search_field.stem_dictionary,
+                            search_field.symbols_to_index.empty() ? symbols_to_index : search_field.symbols_to_index,
+                            search_field.token_separators.empty() ? token_separators : search_field.token_separators);
+        };
+        const auto lead_key = tokenizer_key(most_weighted_field);
+        std::map<decltype(tokenizer_key(most_weighted_field)), std::vector<token_t>> tokenizer_cache;
         for(size_t i = 1; i < weighted_search_fields.size(); i++) {
-            field_query_tokens.emplace_back(query_tokens_t{});
-            field_query_tokens[i] = field_query_tokens[0];
+            field_query_tokens.push_back(field_query_tokens[0]);
+            // Preserve the leading query when a curation removes tokens or the search is a wildcard.
+            if(pre_segmented_query || q_include_tokens.size() != original_token_count ||
+               q_include_tokens.empty() || q_include_tokens.front() == "*") {
+                continue;
+            }
+            const auto& search_field = search_schema.at(weighted_search_fields[i].name);
+            const auto key = tokenizer_key(search_field);
+            if(key == lead_key) {
+                continue;
+            }
+            auto [cached, inserted] = tokenizer_cache.try_emplace(key);
+            if(inserted) {
+                std::vector<std::string> tokens, unstemmed;
+                std::vector<std::vector<std::string>> excludes, phrases;
+                parse_search_query(query, tokens, unstemmed, excludes, phrases, search_field.locale,
+                                   pre_segmented_query, stopwords_set, search_field.get_stemmer(),
+                                   search_field.symbols_to_index, search_field.token_separators);
+                if(tokens != q_include_tokens && !tokens.empty() && tokens.front() != "*") {
+                    for(size_t pos = 0; pos < tokens.size(); ++pos) {
+                        cached->second.emplace_back(pos, tokens[pos], pos + 1 == tokens.size(), tokens[pos].size(), 0);
+                    }
+                }
+            }
+            if(!cached->second.empty()) {
+                field_query_tokens[i].q_include_tokens = cached->second;
+            }
         }
     }
 
@@ -3306,6 +3353,20 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
                                  search_params->qtoken_set, highlight_items);
     }
 
+    const bool use_keep_set = !include_fields_full.empty() && !enable_nested_fields && reference_fields.empty() &&
+                              ref_include_exclude_fields_vec.empty();
+    tsl::htrie_set<char> stored_keys;
+    if(use_keep_set) {
+        stored_keys = include_fields_full;
+        stored_keys.insert(group_by_fields.begin(), group_by_fields.end());
+        for(const auto& item: highlight_items) {
+            stored_keys.insert(item.name);
+            stored_keys.insert(std::string_view(item.name).substr(0, item.name.find('.')));
+        }
+        stored_keys.insert(".flat");
+        stored_keys.insert(fields::reference_helper_fields);
+    }
+
     nlohmann::json result = nlohmann::json::object();
     result["found"] = total;
     if(group_limit != 0) {
@@ -3342,7 +3403,8 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
             const std::string& seq_id_key = get_seq_id_key((uint32_t) field_order_kv->key);
 
             nlohmann::json document;
-            const Option<bool> & document_op = get_document_from_store(seq_id_key, document);
+            const auto document_op = get_document_from_store(seq_id_key, document, false,
+                                                              use_keep_set ? &stored_keys : nullptr);
 
             if(!document_op.ok()) {
                 LOG(ERROR) << "Document fetch error. " << document_op.error();
@@ -6085,10 +6147,19 @@ void Collection::remove_document(nlohmann::json & document, const uint32_t seq_i
         }
     }
 
+    // Freeze the schema across preparation and erasure, without holding an exclusive lock
+    // while tokenizing the old text (updates prepare alongside their new-document tokens).
+    std::shared_lock alter_shlock(alter_mutex);
+    removal_tokens_t removal_tokens;
+    {
+        std::shared_lock prepare_lock(mutex);
+        removal_tokens = Index::prepare_remove_tokens(document, search_schema,
+                                                     symbols_to_index, token_separators);
+    }
     {
         std::unique_lock lock(mutex);
 
-        index->remove(seq_id, document, {}, false);
+        index->remove(seq_id, document, {}, false, nullptr, &removal_tokens);
         if (num_documents != 0) {
             num_documents -= 1;
         }
@@ -6533,8 +6604,85 @@ Option<bool> Collection::get_document_from_store(const uint32_t& seq_id,
     return get_document_from_store(get_seq_id_key(seq_id), document, raw_doc);
 }
 
-Option<bool> Collection::get_document_from_store(const std::string &seq_id_key,
-                                                 nlohmann::json& document, bool raw_doc) const {
+namespace {
+bool skip_stored_string(std::string_view& input) {
+    for(size_t offset = 1; offset < input.size(); ++offset) {
+        if(input[offset] == '"') {
+            input.remove_prefix(offset + 1);
+            return true;
+        }
+        if(input[offset] == '\\') {
+            if(++offset == input.size() ||
+               std::string_view(R"("\\/bfnrtu)").find(input[offset]) == std::string_view::npos) {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+bool select_stored_keys(std::string_view input, const tsl::htrie_set<char>& keys, std::string& selected) {
+    if(input.size() < 2 || input.front() != '{' || input.back() != '}') {
+        return false;
+    }
+    input.remove_prefix(1);
+    input.remove_suffix(1);
+    selected = "{";
+    std::vector<char> closings;
+    while(!input.empty()) {
+        const auto member = input;
+        if(input.front() != '"' || !skip_stored_string(input) || input.empty() || input.front() != ':') {
+            return false;
+        }
+        const auto key = member.substr(1, member.size() - input.size() - 2);
+        if(key.find('\\') != std::string_view::npos) {
+            return false;
+        }
+        input.remove_prefix(1);
+        while(!input.empty() && (input.front() != ',' || !closings.empty())) {
+            const char byte = input.front();
+            if(byte == '"') {
+                if(!skip_stored_string(input)) {
+                    return false;
+                }
+                continue;
+            }
+            if(byte == '{' || byte == '[') {
+                closings.push_back(byte == '{' ? '}' : ']');
+            } else if(byte == '}' || byte == ']') {
+                if(closings.empty() || closings.back() != byte) {
+                    return false;
+                }
+                closings.pop_back();
+            }
+            input.remove_prefix(1);
+        }
+        if(!closings.empty()) {
+            return false;
+        }
+
+        // Match prune_doc's rule for retaining the root of an included path.
+        const auto prefix = keys.equal_prefix_range(key);
+        if(prefix.first != prefix.second) {
+            if(selected.size() > 1) {
+                selected += ',';
+            }
+            selected.append(member.substr(0, member.size() - input.size()));
+        }
+        if(!input.empty()) {
+            input.remove_prefix(1);
+            if(input.empty()) {
+                return false;
+            }
+        }
+    }
+    selected += '}';
+    return true;
+}
+}
+
+Option<bool> Collection::get_document_from_store(const std::string& seq_id_key, nlohmann::json& document,
+                                                bool raw_doc, const tsl::htrie_set<char>* stored_keys) const {
     std::string json_doc_str;
     const auto io_start = request_time_us();
     StoreStatus json_doc_status = store->get(seq_id_key, json_doc_str);
@@ -6555,6 +6703,13 @@ Option<bool> Collection::get_document_from_store(const std::string &seq_id_key,
     }
 
     try {
+        std::string selected;
+        if(stored_keys && select_stored_keys(json_doc_str, *stored_keys, selected)) {
+            document = nlohmann::json::parse(selected, nullptr, false);
+            if(!document.is_discarded()) {
+                return Option<bool>(true);
+            }
+        }
         document = nlohmann::json::parse(json_doc_str);
     } catch(...) {
         return Option<bool>(500, "Error while parsing stored document with sequence ID: " + seq_id_key);

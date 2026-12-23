@@ -227,12 +227,26 @@ Option<std::vector<std::string>*> Store::get_updates_since(const uint64_t seq_nu
 }
 
 void Store::close() {
+    {
+        std::lock_guard queue_lock(compaction_mutex);
+        compaction_stopped = true;
+        compaction_canceled = true;
+    }
+    compaction_ready.notify_all();
+    if(compaction_thread.joinable()) { compaction_thread.join(); }
+    std::string abandoned_ids;
+    for(const auto& range : compaction_ranges) { abandoned_ids += range.begin.substr(0, range.begin.find('_')) + " "; }
+    if(!abandoned_ids.empty()) { LOG(WARNING) << "Canceled drop compactions for collections " << abandoned_ids
+        << "; documents already deleted; POST /operations/db/compact_dropped on this member or automatic compaction reclaims space later"; }
+    compaction_ranges.clear();
     std::unique_lock lock(mutex);
     delete db;
     db = nullptr;
 }
 
 int Store::reload(bool clear_state_dir, const std::string& snapshot_path, int32_t ttl) {
+    compaction_canceled = true;
+    // CompactRange is cancelable; reload can still wait for one flush, while shared-lock writers continue.
     std::unique_lock lock(mutex);
     ++reload_count;
 
@@ -271,6 +285,8 @@ int Store::reload(bool clear_state_dir, const std::string& snapshot_path, int32_
     }
 
     LOG(INFO) << "DB open success!";
+    { std::lock_guard queue_lock(compaction_mutex); compaction_canceled = false; }
+    compaction_ready.notify_all();
 
     return 0;
 }
@@ -283,7 +299,9 @@ rocksdb::Status Store::flush() {
 
 rocksdb::Status Store::compact_all() {
     std::shared_lock lock(mutex);
-    return db->CompactRange(rocksdb::CompactRangeOptions(), nullptr, nullptr);
+    rocksdb::CompactRangeOptions options;
+    options.canceled = &compaction_canceled;
+    return db->CompactRange(options, nullptr, nullptr);
 }
 
 rocksdb::Status Store::create_check_point(rocksdb::Checkpoint** checkpoint_ptr, const std::string& db_snapshot_path) {
@@ -305,13 +323,62 @@ rocksdb::Status Store::create_check_point(rocksdb::Checkpoint** checkpoint_ptr, 
 }
 
 rocksdb::Status Store::delete_range(const std::string& begin_key, const std::string& end_key) {
-    std::unique_lock lock(mutex);
+    std::shared_lock lock(mutex);
     return db->DeleteRange(rocksdb::WriteOptions(), db->DefaultColumnFamily(), begin_key, end_key);
 }
 
 rocksdb::Status Store::compact_range(const rocksdb::Slice& begin_key, const rocksdb::Slice& end_key) {
     std::shared_lock lock(mutex);
-    return db->CompactRange(rocksdb::CompactRangeOptions(), &begin_key, &end_key);
+    rocksdb::CompactRangeOptions options;
+    options.canceled = &compaction_canceled;
+    return db->CompactRange(options, &begin_key, &end_key);
+}
+
+void Store::compact_range_in_background(const std::string& begin_key, const std::string& end_key) {
+    std::lock_guard queue_lock(compaction_mutex);
+    compaction_ranges.push_back({begin_key, end_key, std::chrono::steady_clock::now()});
+    // One range runs at a time because RocksDB serializes overlapping manual compactions and parallel jobs add temporary disk (Paris had 15-27 GiB free during reclaim on 19 Nov, FI#1797); owner: w28's fork lane; delete this limit when logged queue_wait_ms exceeds 3600000 (3600 s), switching to one thread per job.
+    if(!compaction_thread.joinable()) { compaction_thread = std::thread([this] {
+        std::unique_lock queue_lock(compaction_mutex);
+        while(true) {
+            compaction_ready.wait(queue_lock, [this] { return compaction_stopped || (!compaction_canceled && !compaction_ranges.empty()); });
+            if(compaction_stopped) { break; }
+            auto range = compaction_ranges.front(); compaction_ranges.pop_front();
+            queue_lock.unlock();
+            const auto started = std::chrono::steady_clock::now();
+            uint64_t before = 0, after = 0;
+            bool requeue = false, unavailable = false, measured_before = false, measured_after = false;
+            rocksdb::Status status;
+            {
+                std::shared_lock db_lock(mutex);
+                if(!db) { unavailable = requeue = true; compaction_canceled = true; }
+                else if(compaction_canceled) { requeue = true; }
+                else {
+                    rocksdb::Range bounds(range.begin, range.end);
+                    measured_before = db->GetApproximateSizes(&bounds, 1, &before).ok();
+                    status = db->Flush(rocksdb::FlushOptions());
+                    rocksdb::CompactRangeOptions options;
+                    options.canceled = &compaction_canceled;
+                    if(status.ok()) { status = db->CompactRange(options, &bounds.start, &bounds.limit); }
+                    measured_after = db->GetApproximateSizes(&bounds, 1, &after).ok();
+                    requeue = status.IsIncomplete() && status.subcode() == rocksdb::Status::SubCode::kManualCompactionPaused;
+                }
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+            const auto id = range.begin.substr(0, range.begin.find('_'));
+            if(unavailable || (!status.ok() && !requeue)) { LOG(ERROR) << "Drop compaction collection=" << id
+                << (unavailable ? " Could not reclaim the dropped collection's key range because the snapshot load failed and the database is unavailable. Its documents are already deleted, but disk space stays used; the range stays queued and runs after the next successful snapshot load."
+                                : " Failed to reclaim the dropped collection's key range because RocksDB flush or compaction returned an error; this job will not retry. Its documents are already deleted, but disk space stays used until POST /operations/db/compact_dropped on this member or RocksDB's automatic compaction reclaims it.")
+                << " range=[" << range.begin << "," << range.end << ") status=" << (unavailable ? "DB unavailable after reload" : status.ToString()) << " elapsed_ms=" << elapsed; }
+            LOG(INFO) << "Drop compaction collection=" << id << " elapsed_ms=" << elapsed << " queue_wait_ms="
+                << std::chrono::duration_cast<std::chrono::milliseconds>(started - range.queued).count()
+                << " bytes_before=" << (measured_before ? std::to_string(before) : "unread")
+                << " bytes_after=" << (measured_after ? std::to_string(after) : "unread") << " requeued=" << requeue;
+            queue_lock.lock();
+            if(requeue) { range.queued = std::chrono::steady_clock::now(); compaction_ranges.push_front(range); }
+        }
+    }); }
+    compaction_ready.notify_one();
 }
 
 rocksdb::Status Store::compact_dropped_range(const rocksdb::Slice& begin_key, const rocksdb::Slice& end_key,

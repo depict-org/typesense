@@ -608,6 +608,10 @@ void Index::validate_and_preprocess(Index *index,
             }
 
             compute_token_offsets_facets(index_rec, search_schema, token_separators, symbols_to_index);
+            if(index_rec.is_update) {
+                index_rec.removal_tokens = prepare_remove_tokens(index_rec.del_doc, search_schema,
+                                                                 symbols_to_index, token_separators);
+            }
 
             int64_t points = 0;
 
@@ -678,7 +682,8 @@ size_t Index::batch_memory_index(Index *index,
         }
 
         if(index_rec.is_update) {
-            index->remove(index_rec.seq_id, index_rec.del_doc, {}, index_rec.is_update, import_timing);
+            index->remove(index_rec.seq_id, index_rec.del_doc, {}, index_rec.is_update, import_timing,
+                          &index_rec.removal_tokens);
         } else if(index_rec.indexed.ok()) {
             num_indexed++;
         }
@@ -3510,6 +3515,7 @@ void process_results_bruteforce(filter_result_iterator_t* filter_result_iterator
 
 #ifdef TEST_BUILD
     thread_local size_t testing_curated_second_pass_entries = 0;
+    thread_local size_t testing_per_field_query_passes = 0;
     thread_local size_t testing_curated_second_pass_unmaterialized_entries = 0;
     thread_local size_t testing_hnsw_filter_entries = 0;
     thread_local size_t testing_hnsw_unmaterialized_filter_entries = 0;
@@ -4026,6 +4032,54 @@ Option<bool> Index::search(std::vector<query_tokens_t>& field_query_tokens, cons
                                                           enable_typos_for_alpha_numerical_tokens);
         if (!fuzzy_search_fields_op.ok()) {
             return fuzzy_search_fields_op;
+        }
+
+        const auto& lead_tokens = field_query_tokens[0].q_include_tokens;
+        const auto same_tokens = [](const auto& left, const auto& right) {
+            return std::equal(left.begin(), left.end(), right.begin(), right.end(),
+                              [](const token_t& lhs, const token_t& rhs) { return lhs.value == rhs.value; });
+        };
+        std::vector<std::vector<size_t>> token_groups;
+        for(size_t i = 1; i < num_search_fields; ++i) {
+            const auto& tokens = field_query_tokens[i].q_include_tokens;
+            if(same_tokens(lead_tokens, tokens)) {
+                continue;
+            }
+            auto group = std::find_if(token_groups.begin(), token_groups.end(), [&](const auto& fields) {
+                return same_tokens(tokens, field_query_tokens[fields.front()].q_include_tokens);
+            });
+            if(group == token_groups.end()) {
+                token_groups.push_back({i});
+            } else {
+                group->push_back(i);
+            }
+        }
+        for(const auto& group : token_groups) {
+            std::vector<search_field_t> fields;
+            std::vector<bool> field_prefixes;
+            for(auto index : group) {
+                fields.push_back(the_fields[index]);
+                field_prefixes.push_back(the_fields[index].prefix);
+            }
+            std::set<uint64> field_query_hashes;
+#ifdef TEST_BUILD
+            ++testing_per_field_query_passes;
+#endif
+            // Score the alternate token list as a whole-query synonym of the leading list.
+            auto field_search = fuzzy_search_fields(
+                fields, field_query_tokens[group.front()].q_include_tokens, {}, match_type,
+                excluded_result_ids, excluded_result_ids_size, filter_result_iterator, curated_ids_sorted,
+                sort_fields_std, num_typos, searched_queries, qtoken_set, topster, groups_processed,
+                all_result_ids, all_result_ids_len, group_limit, group_by_fields, group_missing_values,
+                prioritize_exact_match, prioritize_token_position, prioritize_num_matching_fields,
+                field_query_hashes, token_order, field_prefixes, typo_tokens_threshold, exhaustive_search,
+                max_candidates, min_len_1typo, min_len_2typo,
+                syn_orig_num_tokens == -1 ? int(lead_tokens.size()) : syn_orig_num_tokens, lead_tokens.size(),
+                true, false, sort_order, field_values, geopoint_indices, is_group_by_first_pass,
+                group_by_missing_value_ids, enable_typos_for_numerical_tokens, enable_typos_for_alpha_numerical_tokens);
+            if(!field_search.ok()) {
+                return field_search;
+            }
         }
 
         // try split/joining tokens if no results are found
@@ -5806,16 +5860,35 @@ void Index::get_field_token_its(const size_t num_search_fields, std::vector<art_
     }
 }
 
-/// Clamps an exact `_eval(..., mode: sum)` total to the range supported by sort scores.
-static inline int64_t clamp_eval_sum(const __int128 sum) {
-    if (sum > static_cast<__int128>(INT64_MAX)) {
-        return INT64_MAX;
-    }
-    if (sum < static_cast<__int128>(INT64_MIN)) {
-        return INT64_MIN;
+struct eval_sum_t {
+    __int128 sum = 0;
+    int64_t wraps = 0;
+
+    void add(__int128 term) {
+        // Keep the signed wraps so large terms can cancel before the final clamp.
+        if (__builtin_add_overflow(sum, term, &sum)) {
+            wraps += term < 0 ? -1 : 1;
+        }
     }
 
-    return static_cast<int64_t>(sum);
+    int64_t score() const {
+        if (wraps != 0) {
+            return wraps > 0 ? INT64_MAX : INT64_MIN;
+        }
+        return static_cast<int64_t>(std::clamp<__int128>(sum, INT64_MIN, INT64_MAX));
+    }
+};
+
+static inline __int128 eval_term_score(const sort_by::eval_t& eval, size_t term_index, uint32_t seq_id) {
+    const auto weight = static_cast<__int128>(eval.scores[term_index]);
+    if (eval.score_maps.empty() || eval.score_maps[term_index] == nullptr) {
+        return weight;
+    }
+
+    const auto& score_map = *eval.score_maps[term_index];
+    const auto value = score_map.find(seq_id);
+    // A missing field value contributes zero to the sum.
+    return value == score_map.end() ? 0 : weight * value->second;
 }
 
 /// Reverses the ordering of an eval score across the full int64 range without negating INT64_MIN.
@@ -5965,7 +6038,7 @@ Option<bool> Index::compute_sort_scores(const std::vector<sort_by>& sort_fields,
                         int64_t selected_score = is_asc ? INT64_MAX : INT64_MIN;
 
                         for (const auto& ref_seq_id: ref_seq_ids) {
-                            __int128 ref_score = 0;
+                            eval_sum_t ref_score;
                             for (eval_index = 0; eval_index < count; eval_index++) {
                                 auto const& eval_ids = eval.eval_ids_vec[eval_index];
                                 auto const& eval_ids_count = eval.eval_ids_count_vec[eval_index];
@@ -5981,11 +6054,11 @@ Option<bool> Index::compute_sort_scores(const std::vector<sort_by>& sort_fields,
                                                                 ref_seq_id) - eval_ids;
                                 if (filter_index < eval_ids_count && eval_ids[filter_index] == ref_seq_id) {
                                     filter_index++;
-                                    ref_score += static_cast<__int128>(eval.scores[eval_index]);
+                                    ref_score.add(eval_term_score(eval, eval_index, ref_seq_id));
                                 }
                             }
 
-                            const auto clamped_ref_score = clamp_eval_sum(ref_score);
+                            const auto clamped_ref_score = ref_score.score();
                             selected_score = is_asc ? std::min(selected_score, clamped_ref_score) :
                                                       std::max(selected_score, clamped_ref_score);
                         }
@@ -6034,7 +6107,7 @@ Option<bool> Index::compute_sort_scores(const std::vector<sort_by>& sort_fields,
                 }
             } else {
                 auto& eval_indexes = filter_indexes.get(i, count);
-                __int128 sum_score = 0;
+                eval_sum_t sum_score;
 
                 for (; eval_index < count; eval_index++) {
                     auto const& eval_ids = eval.eval_ids_vec[eval_index];
@@ -6057,12 +6130,12 @@ Option<bool> Index::compute_sort_scores(const std::vector<sort_by>& sort_fields,
                         if (!is_sum_mode) {
                             break;
                         }
-                        sum_score += static_cast<__int128>(eval.scores[eval_index]);
+                        sum_score.add(eval_term_score(eval, eval_index, seq_id));
                     }
                 }
 
                 if (is_sum_mode) {
-                    scores[i] = clamp_eval_sum(sum_score);
+                    scores[i] = sum_score.score();
                 } else {
                     scores[i] = found ? eval.scores[eval_index] : 0;
                 }
@@ -7154,6 +7227,20 @@ Option<bool> Index::populate_sort_mapping(int* sort_order, std::vector<size_t>& 
             auto& eval_exp = sort_fields_std[i].eval;
             auto count = sort_fields_std[i].eval_expressions.size();
 
+            if (eval_exp.score_maps.empty()) {
+                for (const auto& score_field: eval_exp.score_fields) {
+                    if (score_field.empty()) {
+                        eval_exp.score_maps.push_back(nullptr);
+                        continue;
+                    }
+                    const auto score_map = sort_index.find(score_field);
+                    if (score_map == sort_index.end()) {
+                        return Option<bool>(400, "The `_eval` term `" + score_field + "` has no sort index.");
+                    }
+                    eval_exp.score_maps.push_back(score_map->second);
+                }
+            }
+
             if (eval_exp.eval_ids_vec.size() == count && eval_exp.eval_ids_count_vec.size() == count) {
                 // Both eval_ids_vec and eval_ids_count_vec have already been initialized in the first group_by pass.
                 continue;
@@ -7618,7 +7705,7 @@ void Index::remove_facet_token(const field& search_field, spp::sparse_hash_map<s
 }
 
 void Index::remove_field(uint32_t seq_id, nlohmann::json& document, const std::string& field_name,
-                         const bool is_update) {
+                         const bool is_update, const removal_tokens_t& removal_tokens) {
     const auto& search_field_it = search_schema.find(field_name);
     if(search_field_it == search_schema.end()) {
         return;
@@ -7643,8 +7730,7 @@ void Index::remove_field(uint32_t seq_id, nlohmann::json& document, const std::s
 
     // Go through all the field names and find the keys+values so that they can be removed from in-memory index
     if(search_field.type == field_types::STRING_ARRAY || search_field.type == field_types::STRING) {
-        std::vector<std::string> tokens;
-        tokenize_string_field(document, search_field, tokens, search_field.locale, symbols_to_index, token_separators);
+        const auto& tokens = removal_tokens.at(field_name);
 
         for(size_t i = 0; i < tokens.size(); i++) {
             const auto& token = tokens[i];
@@ -7819,7 +7905,15 @@ void Index::remove_field(uint32_t seq_id, nlohmann::json& document, const std::s
 
 Option<uint32_t> Index::remove(const uint32_t seq_id, nlohmann::json & document,
                                const std::vector<field>& del_fields, const bool is_update,
-                               import_timing_t* import_timing) {
+                               import_timing_t* import_timing, const removal_tokens_t* removal_tokens) {
+    removal_tokens_t prepared_tokens;
+    if(removal_tokens == nullptr) {
+        // Schema alteration calls remove under the collection's shared lock.
+        std::shared_lock prepare_lock(mutex);
+        prepared_tokens = prepare_remove_tokens(document, search_schema, symbols_to_index,
+                                                token_separators, del_fields);
+        removal_tokens = &prepared_tokens;
+    }
     const auto lock_start_us = import_timing ? request_time_us() : 0;
     std::unique_lock lock(mutex);
     if(import_timing) {
@@ -7840,7 +7934,7 @@ Option<uint32_t> Index::remove(const uint32_t seq_id, nlohmann::json & document,
             }
 
             try {
-                remove_field(seq_id, document, the_field.name, is_update);
+                remove_field(seq_id, document, the_field.name, is_update, *removal_tokens);
             } catch(const std::exception& e) {
                 LOG(WARNING) << "Error while removing field `" << the_field.name << "` from document, message: "
                              << e.what();
@@ -7850,7 +7944,7 @@ Option<uint32_t> Index::remove(const uint32_t seq_id, nlohmann::json & document,
         for(auto it = document.begin(); it != document.end(); ++it) {
             const std::string& field_name = it.key();
             try {
-                remove_field(seq_id, document, field_name, is_update);
+                remove_field(seq_id, document, field_name, is_update, *removal_tokens);
             } catch(const std::exception& e) {
                 LOG(WARNING) << "Error while removing field `" << field_name << "` from document, message: "
                              << e.what();
@@ -7865,20 +7959,47 @@ Option<uint32_t> Index::remove(const uint32_t seq_id, nlohmann::json & document,
     return Option<uint32_t>(seq_id);
 }
 
+removal_tokens_t Index::prepare_remove_tokens(nlohmann::json& document,
+                                               const tsl::htrie_map<char, field>& schema,
+                                               const std::vector<char>& symbols_to_index,
+                                               const std::vector<char>& token_separators,
+                                               const std::vector<field>& del_fields) {
+    removal_tokens_t prepared;
+    for(auto& entry: document.items()) {
+        const auto found = schema.find(entry.key());
+        if(found == schema.end() || !found->index || !found->is_string() ||
+           (found->optional && entry.value().is_null())) continue;
+        if(!del_fields.empty() && std::none_of(del_fields.begin(), del_fields.end(),
+               [&](const field& candidate) { return candidate.name == entry.key(); })) continue;
+        try {
+            auto coerced = validator_t::coerce_element(*found, document, entry.value(),
+                                                       "", DIRTY_VALUES::COERCE_OR_REJECT);
+            if(!coerced.ok()) continue; // remove_field retains its existing type-error report.
+            tokenize_string_field(document, *found, prepared[entry.key()], symbols_to_index, token_separators);
+        } catch(const std::exception& error) {
+            prepared.erase(entry.key());
+            LOG(WARNING) << "Error while preparing removal of field `" << entry.key()
+                         << "` from document, message: " << error.what();
+        }
+    }
+    return prepared;
+}
+
 void Index::tokenize_string_field(const nlohmann::json& document, const field& search_field,
-                                  std::vector<std::string>& tokens, const std::string& locale,
+                                  std::vector<std::string>& tokens,
                                   const std::vector<char>& symbols_to_index,
                                   const std::vector<char>& token_separators) {
-
-    const std::string& field_name = search_field.name;
-
+    // Remove exactly the keys insertion wrote, including stemming and truncation.
+    std::unordered_map<std::string, std::vector<uint32_t>> token_to_offsets;
+    const auto& field_symbols = search_field.symbols_to_index.empty() ? symbols_to_index : search_field.symbols_to_index;
+    const auto& field_separators = search_field.token_separators.empty() ? token_separators : search_field.token_separators;
     if(search_field.type == field_types::STRING) {
-        Tokenizer(document[field_name], true, false, locale, symbols_to_index, token_separators).tokenize(tokens);
+        tokenize_string(document[search_field.name], search_field, field_symbols, field_separators, token_to_offsets);
     } else if(search_field.type == field_types::STRING_ARRAY) {
-        const std::vector<std::string>& values = document[field_name].get<std::vector<std::string>>();
-        for(const std::string & value: values) {
-            Tokenizer(value, true, false, locale, symbols_to_index, token_separators).tokenize(tokens);
-        }
+        tokenize_string_array(document[search_field.name], search_field, field_symbols, field_separators, token_to_offsets);
+    }
+    for(const auto& token_offsets : token_to_offsets) {
+        tokens.push_back(token_offsets.first);
     }
 }
 
