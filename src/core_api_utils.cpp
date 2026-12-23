@@ -20,7 +20,7 @@ Option<bool> stateful_remove_docs(deletion_state_t* deletion_state, size_t batch
             bool doc_found = false;
 
             if (deletion_state->return_doc || deletion_state->return_id) {
-                Option<bool> get_op = deletion_state->collection->get_document_from_store(seq_id, doc);
+                Option<bool> get_op = deletion_state->collection->get_document_from_store(seq_id, doc, false, /*fill_cache=*/false);
                 doc_found = get_op.ok();
             }
 

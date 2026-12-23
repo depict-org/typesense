@@ -1032,7 +1032,7 @@ public:
                                           negate_left_join_t& negate_left_join_info,
                                           const bool& validate_field_names = true) const;
 
-    Option<nlohmann::json> get(const std::string & id) const;
+    Option<nlohmann::json> get(const std::string & id, bool fill_cache = true) const;
 
     void cascade_remove_docs(const std::string& field_name, const uint32_t& ref_seq_id,
                              const nlohmann::json& ref_doc, bool remove_from_store = true);
