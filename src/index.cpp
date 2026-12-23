@@ -1721,7 +1721,7 @@ Option<bool> Index::do_facets(std::vector<facet>& facets, facet_query_t & facet_
                     }
                 } else { 
                     facet_count_t& facet_count = a_facet.value_result_map[kv.first];
-                    facet_count.count = a_facet.value_prefix.empty() ? kv.second.count : facet_count.count + kv.second.count;
+                    facet_count.count = is_wildcard_no_filter_query && a_facet.value_prefix.empty() ? kv.second.count : facet_count.count + kv.second.count;
                     facet_count.doc_id = kv.second.doc_id;
                 }
 
@@ -1736,12 +1736,13 @@ Option<bool> Index::do_facets(std::vector<facet>& facets, facet_query_t & facet_
                 if(numerical_index_it != numerical_index.end()) {
                     auto min_max_pair = numerical_index_it->second->get_min_max(result_ids,
                                                                                 results_size);
+                    if(min_max_pair.first > min_max_pair.second) continue;
                     if(facet_field.is_float()) {
-                        a_facet.stats.fvmin = int64_t_to_float(min_max_pair.first);
-                        a_facet.stats.fvmax = int64_t_to_float(min_max_pair.second);
+                        a_facet.stats.fvmin = std::min<double>(a_facet.stats.fvmin, int64_t_to_float(min_max_pair.first));
+                        a_facet.stats.fvmax = std::max<double>(a_facet.stats.fvmax, int64_t_to_float(min_max_pair.second));
                     } else {
-                        a_facet.stats.fvmin = min_max_pair.first;
-                        a_facet.stats.fvmax = min_max_pair.second;
+                        a_facet.stats.fvmin = std::min<double>(a_facet.stats.fvmin, min_max_pair.first);
+                        a_facet.stats.fvmax = std::max<double>(a_facet.stats.fvmax, min_max_pair.second);
                     }
                 }
             }
@@ -6738,7 +6739,7 @@ Option<bool> Index::compute_facet_infos(const std::vector<facet>& facets, facet_
                 // facet_index_type = detect
                 size_t num_facet_values = facet_index_v4->get_facet_count(facet_field.name);
                 facet_infos[findex].use_value_index = (a_facet.sort_field.empty()) &&
-                                                      ( is_wildcard_no_filter_query ||
+                                                      ( a_facet.is_intersected || is_wildcard_no_filter_query ||
                                                         (all_result_ids_len > 1000 && num_facet_values < 250) ||
                                                         (all_result_ids_len > 1000 && all_result_ids_len * 2 > total_docs) ||
                                                         (a_facet.is_sort_by_alpha));
