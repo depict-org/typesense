@@ -5899,6 +5899,22 @@ static inline int64_t reverse_eval_score(const int64_t score) {
     return static_cast<int64_t>(-static_cast<__int128>(score) - 1);
 }
 
+// Find the first matching or later id, starting from the previous document's cursor.
+static const uint32_t* gallop_eval_lower_bound(const uint32_t* cursor, const uint32_t* end, uint32_t seq_id) {
+    if (cursor == end || *cursor >= seq_id) {
+        return cursor;
+    }
+
+    const auto remaining = end - cursor;
+    decltype(end - cursor) first = 1, probe = 1;
+    while (probe < remaining && cursor[probe] < seq_id) {
+        first = probe + 1;
+        probe += std::min(probe, remaining - probe);
+    }
+    // A probe that stops in bounds is already >= seq_id, so it is a valid exclusive bound.
+    return std::lower_bound(cursor + first, cursor + probe, seq_id);
+}
+
 Option<bool> Index::compute_sort_scores(const std::vector<sort_by>& sort_fields, const int* sort_order,
                                         std::array<spp::sparse_hash_map<uint32_t, int64_t, Hasher32>*, 3> field_values,
                                         const std::vector<size_t>& geopoint_indices,
@@ -6105,9 +6121,10 @@ Option<bool> Index::compute_sort_scores(const std::vector<sort_by>& sort_fields,
                         continue;
                     }
 
-                    // Returns iterator to the first element that is >= to value or last if no such element is found.
-                    filter_index = std::lower_bound(eval_ids + filter_index, eval_ids + eval_ids_count, seq_id) -
-                                   eval_ids;
+                    const auto* cursor = eval_ids + filter_index;
+                    const auto* end = eval_ids + eval_ids_count;
+                    filter_index = (is_sum_mode ? gallop_eval_lower_bound(cursor, end, seq_id)
+                                                : std::lower_bound(cursor, end, seq_id)) - eval_ids;
 
                     if (filter_index < eval_ids_count && eval_ids[filter_index] == seq_id) {
                         filter_index++;
