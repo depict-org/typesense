@@ -147,6 +147,8 @@ public:
 
     size_t get_facet_count(const std::string& field_name);
 
+    std::vector<uint32_t> prefix_ids(const std::string& field_name, const std::string& prefix) const;
+
     std::string get_facet_str_val(const std::string& field_name, uint32_t facet_id);
 
     size_t intersect(facet& a_facet, const field& facet_field,

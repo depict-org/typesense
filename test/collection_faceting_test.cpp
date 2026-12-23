@@ -35,6 +35,74 @@ protected:
     }
 };
 
+TEST_F(CollectionFacetingTest, FacetValuePrefix) {
+    std::vector<field> fields = {field("stock_sizes", field_types::STRING_ARRAY, true),
+        field("group", field_types::STRING, true), field("eligible", field_types::BOOL, true)};
+    auto created = collectionManager.create_collection("facet_prefix", 1, fields, "");
+    ASSERT_TRUE(created.ok());
+    auto collection = created.get();
+    for (const auto& document : std::vector<std::string>{
+        R"({"id":"0","group":"g0","eligible":true,"stock_sizes":["71:M","71:L","713:M"]})",
+        R"({"id":"1","group":"g0","eligible":true,"stock_sizes":["71:M","713:XL"]})",
+        R"({"id":"2","group":"g2","eligible":false,"stock_sizes":["71:M","71:S","713:S"]})",
+        R"({"id":"3","group":"g3","eligible":true,"stock_sizes":["71:L","713:XXL"]})"}) {
+        ASSERT_TRUE(collection->add(document).ok());
+    }
+    auto search = [&](const std::string& facet_by, const std::string& strategy, bool grouped,
+                      const std::string& maximum = "50", const std::string& facet_query = "") {
+        std::map<std::string, std::string> params = {{"collection", "facet_prefix"}, {"q", "*"},
+            {"filter_by", "eligible:=true"}, {"facet_by", facet_by}, {"facet_strategy", strategy},
+            {"pinned_hits", "2:1"}, {"per_page", "10"}, {"max_facet_values", maximum},
+            {"facet_query", facet_query}, {"enable_analytics", "false"}};
+        if (grouped) { params["group_by"] = "group"; params["group_limit"] = "1"; }
+        nlohmann::json embedded = nlohmann::json::object();
+        std::string response;
+        auto result = collectionManager.do_search(params, embedded, response, 0);
+        return std::make_pair(result, result.ok() ? nlohmann::json::parse(response) : nlohmann::json());
+    };
+    auto facet_index = collection->_get_index()->_get_facet_index();
+    for (bool dropped : {false, true}) {
+        if (dropped) {
+            facet_index->check_for_high_cardinality("stock_sizes", 20000);
+            ASSERT_FALSE(facet_index->has_value_index("stock_sizes"));
+        }
+        for (const std::string strategy : {"top_values", "exhaustive"}) for (bool grouped : {false, true})
+        for (const std::string order : {"", ",sort_by:_alpha:asc"}) {
+            SCOPED_TRACE(strategy + (grouped ? " grouped" : " ungrouped") + (dropped ? " dropped" : " indexed"));
+            auto full = search(order.empty() ? "stock_sizes" : "stock_sizes(" + order.substr(1) + ")", strategy, grouped);
+            ASSERT_TRUE(full.first.ok()) << full.first.error();
+            auto prefixed = search("stock_sizes(prefix:`71:`" + order + ")", strategy, grouped);
+            ASSERT_TRUE(prefixed.first.ok()) << prefixed.first.error();
+            nlohmann::json expected = nlohmann::json::array();
+            for (const auto& count : full.second["facet_counts"][0]["counts"]) {
+                if (count["value"].get<std::string>().compare(0, 3, "71:") == 0) expected.push_back(count);
+            }
+            ASSERT_EQ(3, expected.size());
+            for (const auto& count : expected) {
+                if (count["value"] == "71:M") { EXPECT_EQ(grouped ? 2 : 3, count["count"]); }
+            }
+            EXPECT_EQ(expected, prefixed.second["facet_counts"][0]["counts"]);
+            auto limited = search("stock_sizes(prefix:`71:`" + order + ")", strategy, grouped, "2");
+            ASSERT_TRUE(limited.first.ok()) << limited.first.error();
+            expected.erase(expected.begin() + 2, expected.end());
+            EXPECT_EQ(expected, limited.second["facet_counts"][0]["counts"]);
+        }
+    }
+    for (const std::string malformed : {"stock_sizes(prefix:``)", "stock_sizes(prefix:71:)",
+        "stock_sizes(prefix:`71:)", "stock_sizes(prefix:`71:`)junk", "stock_sizes(prefix:`71:`)junk)", "stock_sizes(prefx:`71:`)",
+        "stock_sizes(prefix:`71:`,prefix:`713:`)", "eligible(prefix:`true`)"}) {
+        auto result = search(malformed, "exhaustive", false);
+        EXPECT_FALSE(result.first.ok()) << malformed;
+        if (!result.first.ok()) { EXPECT_EQ(400, result.first.code()) << result.first.error(); }
+    }
+    auto query = search("stock_sizes(prefix:`71:`)", "exhaustive", false, "50", "stock_sizes:M");
+    ASSERT_FALSE(query.first.ok());
+    EXPECT_EQ(400, query.first.code());
+    auto punctuation = search("stock_sizes(prefix:`71 (a),b:`)", "exhaustive", false);
+    ASSERT_TRUE(punctuation.first.ok()) << punctuation.first.error();
+    EXPECT_TRUE(punctuation.second["facet_counts"][0]["counts"].empty());
+}
+
 TEST_F(CollectionFacetingTest, FacetCounts) {
     Collection *coll_array_fields;
 

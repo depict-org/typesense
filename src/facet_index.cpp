@@ -58,6 +58,18 @@ std::vector<uint32_t> facet_index_t::exact_match(const std::string& field_name,
     return matches;
 }
 
+std::vector<uint32_t> facet_index_t::prefix_ids(const std::string& field_name, const std::string& prefix) const {
+    std::vector<uint32_t> matches;
+    const auto found = facet_field_map.find(field_name);
+    if (found == facet_field_map.end()) return matches;
+    const auto& values = found->second.fvalue_seq_ids;
+    for (auto value = values.lower_bound(prefix);
+         value != values.end() && value->first.compare(0, prefix.size(), prefix) == 0; ++value) {
+        matches.push_back(value->second.facet_id);
+    }
+    return matches;
+}
+
 void facet_index_t::initialize(const std::string& field) {
     const auto facet_field_map_it = facet_field_map.find(field);
     if(facet_field_map_it == facet_field_map.end()) {
@@ -371,6 +383,16 @@ size_t facet_index_t::intersect(facet& a_facet, const field& facet_field,
         }
     };
 
+    if (!a_facet.value_prefix.empty()) {
+        for (auto value = facet_index_map.lower_bound(a_facet.value_prefix);
+             value != facet_index_map.end() && value->first.compare(0, a_facet.value_prefix.size(), a_facet.value_prefix) == 0; ++value) {
+            auto ids = value->second.seq_ids;
+            if (!ids) continue;
+            uint32_t count = ids_t::intersect_count(ids, result_ids, result_ids_len, false, 1);
+            if (count) found[value->first] = {ids_t::first_id(ids), count};
+        }
+        return found.size();
+    }
     if(sort_order.empty()) {
         for (auto facet_count_it = counter_list.begin(); facet_count_it != counter_list.end();
              ++facet_count_it) {
