@@ -1,9 +1,12 @@
 #include "include/store.h"
+#include <rocksdb/cache.h>
+#include <rocksdb/table.h>
 #include <rocksdb/convenience.h>
 
 Store::Store(const std::string & state_dir_path, const size_t wal_ttl_secs, const size_t wal_size_mb, bool disable_wal,
              int32_t ttl, size_t write_buffer_size,size_t max_write_buffer_number, size_t max_log_file_size,
-             size_t keep_log_file_num): state_dir_path(state_dir_path) {
+             size_t keep_log_file_num, size_t block_cache_size_mb):
+        state_dir_path(state_dir_path), custom_block_cache(block_cache_size_mb != 0) {
     // Optimize RocksDB
     options.IncreaseParallelism();
     options.OptimizeLevelStyleCompaction();
@@ -13,6 +16,21 @@ Store::Store(const std::string & state_dir_path, const size_t wal_ttl_secs, cons
     options.max_write_buffer_number = max_write_buffer_number;
     options.merge_operator.reset(new UInt64AddOperator);
     options.compression = rocksdb::CompressionType::kSnappyCompression;
+
+    if(custom_block_cache) {
+        // Keep at least 2 MiB per shard so a 1.2 MiB document fits with its block metadata.
+        int shard_bits = 0;
+        while(shard_bits < 6 && (block_cache_size_mb >> (shard_bits + 1)) >= 2) {
+            ++shard_bits;
+        }
+        rocksdb::BlockBasedTableOptions table;
+        table.block_cache = rocksdb::NewLRUCache(block_cache_size_mb << 20, shard_bits);
+        options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(table));
+        LOG(INFO) << "The RocksDB block cache for " << state_dir_path << " is set to "
+                  << block_cache_size_mb << " MiB.";
+    } else {
+        LOG(INFO) << "The RocksDB block cache for " << state_dir_path << " uses the default size of 8 MiB.";
+    }
 
     options.max_log_file_size = max_log_file_size;
     options.keep_log_file_num = keep_log_file_num;
@@ -97,9 +115,11 @@ bool Store::contains(const std::string& key) const {
     return status.ok() && !status.IsNotFound();
 }
 
-StoreStatus Store::get(const std::string& key, std::string& value) const {
+StoreStatus Store::get(const std::string& key, std::string& value, bool fill_cache) const {
     std::shared_lock lock(mutex);
-    rocksdb::Status status = db->Get(rocksdb::ReadOptions(), key, &value);
+    rocksdb::ReadOptions read_opts;
+    read_opts.fill_cache = !custom_block_cache || fill_cache;
+    rocksdb::Status status = db->Get(read_opts, key, &value);
 
     if(status.ok()) {
         return StoreStatus::FOUND;
@@ -122,6 +142,8 @@ bool Store::remove(const std::string& key) {
 rocksdb::Iterator* Store::scan(const std::string & prefix, const rocksdb::Slice* iterate_upper_bound) {
     std::shared_lock lock(mutex);
     rocksdb::ReadOptions read_opts;
+    // Exports and index rebuilds after snapshot loads can scan the entire store.
+    read_opts.fill_cache = !custom_block_cache;
     if(iterate_upper_bound) {
         read_opts.iterate_upper_bound = iterate_upper_bound;
     }
@@ -138,6 +160,7 @@ rocksdb::Iterator* Store::get_iterator() {
 
 rocksdb::Status Store::scan_fill(const std::string& prefix_start, const std::string& prefix_end, std::vector<std::string> & values) {
     rocksdb::ReadOptions read_opts;
+    read_opts.fill_cache = !custom_block_cache;
     rocksdb::Slice upper_bound(prefix_end);
     read_opts.iterate_upper_bound = &upper_bound;
 

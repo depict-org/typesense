@@ -2,9 +2,18 @@
 #include "json.hpp"
 #include "tsconfig.h"
 #include "file_utils.h"
+#include <charconv>
 #include <fstream>
 #include <thread>
 #include <mutex>
+
+void Config::set_db_block_cache_size_mb(const std::string& value) {
+    const auto end = value.data() + value.size();
+    auto result = std::from_chars(value.data(), end, db_block_cache_size_mb);
+    if(result.ec != std::errc() || result.ptr != end) {
+        db_block_cache_size_mb = -1;
+    }
+}
 
 Option<bool> Config::update_config(const nlohmann::json& req_json) {
     bool found_config = false;
@@ -300,6 +309,10 @@ void Config::load_config_env() {
         this->analytics_minute_rate_limit = std::stoi(get_env("TYPESENSE_ANALYTICS_MINUTE_RATE_LIMIT"));
     }
 
+    if(auto value = get_env("TYPESENSE_DB_BLOCK_CACHE_SIZE_MB"); !value.empty()) {
+        set_db_block_cache_size_mb(value);
+    }
+
     if(!get_env("TYPESENSE_DB_WRITE_BUFFER_SIZE").empty()) {
         this->db_write_buffer_size = std::stoi(get_env("TYPESENSE_DB_WRITE_BUFFER_SIZE"));
     }
@@ -559,6 +572,10 @@ void Config::load_config_file(cmdline::parser& options) {
         this->filter_by_max_ops = (uint16_t) reader.GetInteger("server", "filter-by-max-ops", FILTER_BY_DEFAULT_OPERATIONS);
     }
 
+    if(reader.Exists("server", "db-block-cache-size-mb")) {
+        set_db_block_cache_size_mb(reader.Get("server", "db-block-cache-size-mb", ""));
+    }
+
     if(reader.Exists("server", "db-write-buffer-size")) {
         this->db_write_buffer_size = (size_t) reader.GetInteger("server", "db-write-buffer-size", 4*1048576);
     }
@@ -790,6 +807,10 @@ void Config::load_config_cmd_args(cmdline::parser& options)  {
 
     if(options.exist("filter-by-max-ops")) {
         this->filter_by_max_ops = options.get<uint16_t>("filter-by-max-ops");
+    }
+
+    if(options.exist("db-block-cache-size-mb")) {
+        set_db_block_cache_size_mb(options.get<std::string>("db-block-cache-size-mb"));
     }
 
     if(options.exist("db-write-buffer-size")) {

@@ -155,7 +155,7 @@ Option<bool> Collection::update_async_references_with_lock(const std::string& re
         auto const& seq_id = filter_result.docs[i];
 
         nlohmann::json existing_document;
-        auto get_doc_op = get_document_from_store(get_seq_id_key(seq_id), existing_document);
+        auto get_doc_op = get_document_from_store(seq_id, existing_document, false, /*fill_cache=*/false);
         if (!get_doc_op.ok()) {
             if (get_doc_op.code() == 404) {
                 LOG(ERROR) << "`" << name << "` collection: Sequence ID `" << seq_id << "` exists, but document is missing.";
@@ -606,7 +606,7 @@ nlohmann::json Collection::add_many(std::vector<std::string>& json_lines, nlohma
             record.is_update = !doc_seq_id_op.get().is_new;
 
             if(record.is_update) {
-                get_document_from_store(get_seq_id_key(seq_id), record.old_doc);
+                get_document_from_store(seq_id, record.old_doc, false, /*fill_cache=*/false);
             }
 
             std::string fallback_field_type_copy;
@@ -832,7 +832,7 @@ Option<nlohmann::json> Collection::update_matching_filter(const std::string& fil
                 uint32_t seq_id = filter_result.docs[i++];
                 nlohmann::json existing_document;
 
-                auto get_doc_op = get_document_from_store(get_seq_id_key(seq_id), existing_document);
+                auto get_doc_op = get_document_from_store(seq_id, existing_document, false, /*fill_cache=*/false);
                 if (!get_doc_op.ok()) {
                     continue;
                 }
@@ -6097,7 +6097,7 @@ void Collection::highlight_text(const string& highlight_start_tag, const string&
     }
 }
 
-Option<nlohmann::json> Collection::get(const std::string & id) const {
+Option<nlohmann::json> Collection::get(const std::string & id, bool fill_cache) const {
     std::string seq_id_str;
     StoreStatus seq_id_status = store->get(get_doc_id_key(id), seq_id_str);
 
@@ -6112,7 +6112,7 @@ Option<nlohmann::json> Collection::get(const std::string & id) const {
     uint32_t seq_id = (uint32_t) std::stoul(seq_id_str);
 
     std::string parsed_document;
-    StoreStatus doc_status = store->get(get_seq_id_key(seq_id), parsed_document);
+    StoreStatus doc_status = store->get(get_seq_id_key(seq_id), parsed_document, fill_cache);
 
     if(doc_status == StoreStatus::NOT_FOUND) {
         LOG(ERROR) << "Sequence ID exists, but document is missing for id: " << id;
@@ -6212,7 +6212,7 @@ void Collection::cascade_remove_docs(const std::string& field_name, const uint32
             auto const& seq_id = filter_result.docs[i];
 
             nlohmann::json existing_document;
-            auto get_doc_op = get_document_from_store(get_seq_id_key(seq_id), existing_document);
+            auto get_doc_op = get_document_from_store(seq_id, existing_document, false, /*fill_cache=*/false);
 
             if (!get_doc_op.ok()) {
                 if (get_doc_op.code() == 404) {
@@ -6275,7 +6275,7 @@ void Collection::cascade_remove_docs(const std::string& field_name, const uint32
             auto const& seq_id = filter_result.docs[i];
 
             nlohmann::json existing_document;
-            auto get_doc_op = get_document_from_store(get_seq_id_key(seq_id), existing_document);
+            auto get_doc_op = get_document_from_store(seq_id, existing_document, false, /*fill_cache=*/false);
 
             if (!get_doc_op.ok()) {
                 if (get_doc_op.code() == 404) {
@@ -6389,7 +6389,7 @@ Option<std::string> Collection::remove(const std::string & id, const bool remove
     uint32_t seq_id = (uint32_t) std::stoul(seq_id_str);
 
     nlohmann::json document;
-    auto get_doc_op = get_document_from_store(get_seq_id_key(seq_id), document);
+    auto get_doc_op = get_document_from_store(seq_id, document, false, /*fill_cache=*/false);
 
     if(!get_doc_op.ok()) {
         if(get_doc_op.code() == 404) {
@@ -6406,7 +6406,7 @@ Option<std::string> Collection::remove(const std::string & id, const bool remove
 
 Option<bool> Collection::remove_if_found(uint32_t seq_id, const bool remove_from_store) {
     nlohmann::json document;
-    auto get_doc_op = get_document_from_store(get_seq_id_key(seq_id), document);
+    auto get_doc_op = get_document_from_store(seq_id, document, false, /*fill_cache=*/false);
 
     if(!get_doc_op.ok()) {
         if(get_doc_op.code() == 404) {
@@ -6604,8 +6604,8 @@ Option<bool> Collection::update_apikey(const nlohmann::json& model_config, const
 }
 
 Option<bool> Collection::get_document_from_store(const uint32_t& seq_id,
-                                                 nlohmann::json& document, bool raw_doc) const {
-    return get_document_from_store(get_seq_id_key(seq_id), document, raw_doc);
+                                                 nlohmann::json& document, bool raw_doc, bool fill_cache) const {
+    return get_document_from_store(get_seq_id_key(seq_id), document, raw_doc, nullptr, fill_cache);
 }
 
 namespace {
@@ -6686,10 +6686,10 @@ bool select_stored_keys(std::string_view input, const tsl::htrie_set<char>& keys
 }
 
 Option<bool> Collection::get_document_from_store(const std::string& seq_id_key, nlohmann::json& document,
-                                                bool raw_doc, const tsl::htrie_set<char>* stored_keys) const {
+                                                bool raw_doc, const tsl::htrie_set<char>* stored_keys, bool fill_cache) const {
     std::string json_doc_str;
     const auto io_start = request_time_us();
-    StoreStatus json_doc_status = store->get(seq_id_key, json_doc_str);
+    StoreStatus json_doc_status = store->get(seq_id_key, json_doc_str, fill_cache);
     request_waits.io_us += request_time_us() - io_start;
 
     if(json_doc_status != StoreStatus::FOUND) {

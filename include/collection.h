@@ -835,9 +835,9 @@ public:
     static uint32_t get_seq_id_from_key(const std::string & key);
 
     Option<bool> get_document_from_store(const std::string& seq_id_key, nlohmann::json& document, bool raw_doc = false,
-                                         const tsl::htrie_set<char>* stored_keys = nullptr) const;
+                                         const tsl::htrie_set<char>* stored_keys = nullptr, bool fill_cache = true) const;
 
-    Option<bool> get_document_from_store(const uint32_t& seq_id, nlohmann::json & document, bool raw_doc = false) const;
+    Option<bool> get_document_from_store(const uint32_t& seq_id, nlohmann::json & document, bool raw_doc = false, bool fill_cache = true) const;
 
     Option<uint32_t> index_in_memory(nlohmann::json & document, uint32_t seq_id,
                                      const index_operation_t op, const DIRTY_VALUES& dirty_values);
@@ -1032,7 +1032,7 @@ public:
                                           negate_left_join_t& negate_left_join_info,
                                           const bool& validate_field_names = true) const;
 
-    Option<nlohmann::json> get(const std::string & id) const;
+    Option<nlohmann::json> get(const std::string & id, bool fill_cache = true) const;
 
     void cascade_remove_docs(const std::string& field_name, const uint32_t& ref_seq_id,
                              const nlohmann::json& ref_doc, bool remove_from_store = true);

@@ -61,6 +61,7 @@ private:
     const std::string state_dir_path;
     rocksdb::DB *db;
     rocksdb::Options options;
+    const bool custom_block_cache;
     rocksdb::WriteOptions write_options;
 
     // Used to protect assignment to DB handle, which is otherwise thread safe
@@ -89,7 +90,8 @@ public:
           size_t write_buffer_size = 4*1048576,
           size_t max_write_buffer_number = 2,
           size_t max_log_file_size = 4*1048576,
-          size_t keep_log_file_num = 5);
+          size_t keep_log_file_num = 5,
+          size_t block_cache_size_mb = 0);
 
     ~Store();
 
@@ -99,7 +101,7 @@ public:
 
     bool contains(const std::string& key) const;
 
-    StoreStatus get(const std::string& key, std::string& value) const;
+    StoreStatus get(const std::string& key, std::string& value, bool fill_cache = true) const;
 
     bool remove(const std::string& key);
 

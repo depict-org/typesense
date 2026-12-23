@@ -1949,7 +1949,7 @@ bool del_remove_document(const std::shared_ptr<http_req>& req, const std::shared
         return false;
     }
 
-    Option<nlohmann::json> doc_option = collection->get(doc_id);
+    Option<nlohmann::json> doc_option = collection->get(doc_id, /*fill_cache=*/false);
 
     if (!doc_option.ok()) {
         if (ignore_not_found && doc_option.code() == 404) {
