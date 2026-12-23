@@ -14,4 +14,6 @@ run --define=BRPC_WITH_GLOG=true
 
 build --enable_platform_specific_config
 
+# Optimize external C and C++ sources without overriding foreign build flags.
+build:linux --per_file_copt=external/.*@-O2
 build:linux --action_env=BAZEL_LINKLIBS="-l%:libstdc++.a -l%:libgcc.a"
