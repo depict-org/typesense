@@ -136,6 +136,8 @@ void init_cmdline_options(cmdline::parser & options, int argc, char **argv) {
     options.add<bool>("proxy-allow-only-peer-src-ips", '\0', "Allow only peers as src IPs for proxy.", false, false);
 
     //rocksdb options
+    options.add<std::string>("db-block-cache-size-mb", '\0',
+                             "Shared document block cache in MiB (0 uses the RocksDB default, minimum 2).", false);
     options.add<uint32_t>("db-write-buffer-size", '\0', "rocksdb write buffer size.", false);
     options.add<uint32_t>("db-max-write-buffer-number", '\0', "rocksdb max write buffer number.", false);
     options.add<uint32_t>("db-max-log-file-size", '\0', "rocksdb max logfile size.", false);
@@ -556,7 +558,7 @@ int run_server(const Config & config, const std::string & version, void (*master
 
     // primary DB used for storing the documents: we will not use WAL since Raft provides that
     Store store(db_dir, 24*60*60, 1024, true, 0, db_write_buffer_size, db_max_write_buffer_number,
-                db_max_log_file_size, db_keep_log_file_num);
+                db_max_log_file_size, db_keep_log_file_num, config.get_db_block_cache_size_mb());
 
     // meta DB for storing house keeping things
     Store meta_store(meta_dir, 24*60*60, 1024, false);

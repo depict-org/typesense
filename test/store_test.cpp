@@ -166,3 +166,33 @@ TEST(StoreTest, Contains) {
     ASSERT_EQ(false, primary_store.contains("foo"));
     ASSERT_EQ(false, primary_store.contains("foo5"));
 }
+
+TEST(StoreTest, DocumentBlockCache) {
+    char path[] = "/tmp/typesense-block-cache-XXXXXX";
+    ASSERT_NE(nullptr, mkdtemp(path));
+    {
+        Store store(path, 86400, 1024, true, 0, 4 << 20, 2, 4 << 20, 5, 16);
+        auto db = store._get_db_unsafe();
+        uint64_t capacity, before, after;
+        ASSERT_TRUE(db->GetIntProperty(rocksdb::DB::Properties::kBlockCacheCapacity, &capacity));
+        ASSERT_EQ(16ULL << 20, capacity);
+
+        const std::string value(1258292, 'x');
+        ASSERT_TRUE(store.insert("doc", value));
+        ASSERT_TRUE(db->Flush(rocksdb::FlushOptions()).ok());
+        ASSERT_TRUE(db->GetIntProperty(rocksdb::DB::Properties::kBlockCacheUsage, &before));
+        std::unique_ptr<rocksdb::Iterator> it(store.scan("doc", nullptr));
+        ASSERT_TRUE(it->Valid());
+        it.reset();
+        std::string result;
+        ASSERT_EQ(FOUND, store.get("doc", result, false));
+        ASSERT_TRUE(db->GetIntProperty(rocksdb::DB::Properties::kBlockCacheUsage, &after));
+        EXPECT_EQ(before, after);
+
+        ASSERT_EQ(FOUND, store.get("doc", result));
+        EXPECT_EQ(value, result);
+        ASSERT_TRUE(db->GetIntProperty(rocksdb::DB::Properties::kBlockCacheUsage, &after));
+        EXPECT_GE(after, before + value.size());
+    }
+    ASSERT_TRUE(rocksdb::DestroyDB(path, rocksdb::Options()).ok());
+}

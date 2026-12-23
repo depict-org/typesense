@@ -6604,8 +6604,8 @@ Option<bool> Collection::update_apikey(const nlohmann::json& model_config, const
 }
 
 Option<bool> Collection::get_document_from_store(const uint32_t& seq_id,
-                                                 nlohmann::json& document, bool raw_doc) const {
-    return get_document_from_store(get_seq_id_key(seq_id), document, raw_doc);
+                                                 nlohmann::json& document, bool raw_doc, bool fill_cache) const {
+    return get_document_from_store(get_seq_id_key(seq_id), document, raw_doc, nullptr, fill_cache);
 }
 
 namespace {
@@ -6686,10 +6686,10 @@ bool select_stored_keys(std::string_view input, const tsl::htrie_set<char>& keys
 }
 
 Option<bool> Collection::get_document_from_store(const std::string& seq_id_key, nlohmann::json& document,
-                                                bool raw_doc, const tsl::htrie_set<char>* stored_keys) const {
+                                                bool raw_doc, const tsl::htrie_set<char>* stored_keys, bool fill_cache) const {
     std::string json_doc_str;
     const auto io_start = request_time_us();
-    StoreStatus json_doc_status = store->get(seq_id_key, json_doc_str);
+    StoreStatus json_doc_status = store->get(seq_id_key, json_doc_str, fill_cache);
     request_waits.io_us += request_time_us() - io_start;
 
     if(json_doc_status != StoreStatus::FOUND) {

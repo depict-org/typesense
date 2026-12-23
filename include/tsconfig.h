@@ -91,6 +91,9 @@ private:
     uint32_t max_group_limit;
     uint32_t max_query_length;
 
+    int db_block_cache_size_mb = 0;
+    void set_db_block_cache_size_mb(const std::string& value);
+
     uint32_t db_write_buffer_size;
 
     uint32_t db_max_write_buffer_number;
@@ -526,6 +529,10 @@ public:
         return this->max_group_limit;
     }
 
+    size_t get_db_block_cache_size_mb() const {
+        return db_block_cache_size_mb;
+    }
+
     uint32_t get_db_write_buffer_size() const {
         return this->db_write_buffer_size;
     }
@@ -590,6 +597,11 @@ public:
     Option<bool> is_valid() {
         if(this->config_file_validity == -1) {
             return Option<bool>(500, "Error parsing the configuration file.");
+        }
+
+        if(db_block_cache_size_mb < 0 || db_block_cache_size_mb == 1 ||
+           static_cast<size_t>(db_block_cache_size_mb) > SIZE_MAX / (1ULL << 20)) {
+            return Option<bool>(500, "db-block-cache-size-mb must be 0 or at least 2 MiB and fit in memory address space.");
         }
 
         if(data_dir.empty()) {

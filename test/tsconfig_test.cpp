@@ -31,6 +31,7 @@ TEST(ConfigTest, LoadCmdLineArguments) {
         "--api-key=abcd",
         "--listen-port=8080",
         "--max-per-page=250",
+        "--db-block-cache-size-mb=2048",
     };
 
     std::vector<char*> argv = get_argv(args);
@@ -39,7 +40,9 @@ TEST(ConfigTest, LoadCmdLineArguments) {
     options.parse(argv.size() - 1, argv.data());
 
     ConfigImpl config;
+    ASSERT_EQ(0u, config.get_db_block_cache_size_mb());
     config.load_config_cmd_args(options);
+    ASSERT_EQ(2048u, config.get_db_block_cache_size_mb());
 
     ASSERT_EQ("abcd", config.get_api_key());
     ASSERT_EQ(8080, config.get_api_port());
