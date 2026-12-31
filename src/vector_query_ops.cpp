@@ -288,6 +288,9 @@ Option<bool> VectorQueryOps::parse_vector_query_str(const std::string& vector_qu
                 (!vector_query.cut_tokens.empty() && vector_query.cut_by.empty())) {
                 return Option<bool>(400, "Use `cut_tokens` and `cut_prefix` together with `cut_by`.");
             }
+            if (!vector_query.cut_by.empty() && (vector_query.values.empty() || vector_query.k == 0)) {
+                return Option<bool>(400, "`cut_by` needs a vector and a `k` above 0");
+            }
             if (!vector_query.cut_by.empty() && vector_query.flat_search_cutoff > 0) {
                 return Option<bool>(400, "`cut_by` requires a zero `flat_search_cutoff`.");
             }

@@ -294,17 +294,20 @@ TEST_F(CollectionVectorTest, NeighbourCutNoBoundAndValidation) {
         actual.erase("neighbour_cut");
         EXPECT_EQ(expected, actual);
     }
-    for (const std::string bad : {"cut_by:label", "cut_by:missing", "cut_by:units,flat_search_cutoff:1",
+    for (const std::string bad : {"vec:([],k:5,cut_by:units)", "vec:([1,0,0,0],cut_by:units)",
+                                  "vec:([1,0,0,0],k:0,cut_by:units)",
+                                  "cut_by:label", "cut_by:missing", "cut_by:units,flat_search_cutoff:1",
                                   "cut_by:units,cut_tokens:label,cut_prefix:se", "cut_by:units,cut_prefix:se",
                                   "cut_tokens:label,cut_prefix:se", "cut_by:units,cut_tokens:tags,cut_prefix:x y",
                                   "cut_by:units,cut_tokens:tags,cut_prefix:x:y", "cut_by:units,cut_tokens:tags,cut_prefix:x,y"}) {
         std::map<std::string, std::string> params = {{"collection", "small"}, {"q", "*"},
-            {"vector_query", query + "k:5," + bad + ")"}};
+            {"vector_query", bad.rfind("vec:", 0) == 0 ? bad : query + "k:5," + bad + ")"}};
         std::string response;
         nlohmann::json embedded;
         auto result = collectionManager.do_search(params, embedded, response, 0);
         ASSERT_FALSE(result.ok()) << bad;
         EXPECT_EQ(400, result.code()) << bad;
+        if (bad.rfind("vec:", 0) == 0) EXPECT_EQ("`cut_by` needs a vector and a `k` above 0", result.error());
         if (bad.find("tags") != std::string::npos) EXPECT_NE(std::string::npos, result.error().find("cut_prefix"));
     }
 }

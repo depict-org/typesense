@@ -3691,6 +3691,16 @@ Option<bool> Index::search(std::vector<query_tokens_t>& field_query_tokens, cons
                    eval_membership_cache_t* eval_cache) const {
     auto lock = timed_shared_lock(mutex, "index", get_collection_name());
 
+    // The collection can already advertise a field that this index has yet to add.
+    if (!vector_query.cut_by.empty()) {
+        if (search_schema.count(vector_query.cut_by) == 0) {
+            return Option<bool>(400, "`cut_by` must name a sortable integer field.");
+        }
+        if (!vector_query.cut_tokens.empty() && search_schema.count(vector_query.cut_tokens) == 0) {
+            return Option<bool>(400, "`cut_tokens` must name a string facet.");
+        }
+    }
+
     group_found_params_t group_found_params{};
     if (is_group_by_first_pass) {
         for (size_t i = 0; i < sort_fields_std.size(); i++) {
