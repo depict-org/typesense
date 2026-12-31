@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include "option.h"
+#include <optional>
 #include <limits>
 
 class Collection;
@@ -12,6 +13,10 @@ struct vector_query_t {
     size_t k = 0;
     size_t flat_search_cutoff = 0;
     float distance_threshold = std::numeric_limits<float>::max();
+    std::string cut_by;
+    std::string cut_tokens;
+    std::string cut_prefix;
+    mutable std::optional<double> neighbour_cut;
     std::vector<float> values;
 
     uint32_t seq_id = 0;
@@ -28,6 +33,10 @@ struct vector_query_t {
         field_name.clear();
         k = 0;
         distance_threshold = 2.01;
+        cut_by.clear();
+        cut_tokens.clear();
+        cut_prefix.clear();
+        neighbour_cut.reset();
         values.clear();
         seq_id = 0;
         query_doc_given = false;

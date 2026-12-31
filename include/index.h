@@ -732,6 +732,11 @@ private:
         return name.empty() ? "" : name.substr(0, name.size() - 1);
     }
 
+    void process_results_hnsw_index(filter_result_iterator_t* filter_result_iterator, const vector_query_t& vector_query,
+                                    hnsw_index_t* field_vector_index, VectorFilterFunctor& filterFunctor, size_t k,
+                                    std::vector<std::pair<float, single_filter_result_t>>& dist_results,
+                                    bool is_wildcard_non_phrase_query = false) const;
+
     Option<uint32_t> get_sort_index_value(const std::string& field_name,
                                           const uint32_t& seq_id) const;
 

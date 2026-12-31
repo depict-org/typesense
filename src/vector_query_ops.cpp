@@ -92,6 +92,16 @@ Option<bool> VectorQueryOps::parse_vector_query_str(const std::string& vector_qu
 
                 std::vector<std::string> param_kv;
                 StringUtils::split(param_kv_str, param_kv, ":");
+                if (!param_kv.empty() && param_kv[0] == "cut_prefix") {
+                    // A comma in the inventory leaves a fragment instead of the next key:value.
+                    if (param_kv.size() != 2 || std::count(param_kv_str.begin(), param_kv_str.end(), ':') != 1 ||
+                        param_kv[1].find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos ||
+                        (i + 1 < param_kvs.size() && param_kvs[i + 1].find(':') == std::string::npos)) {
+                        return Option<bool>(400, "`cut_prefix` must contain only ASCII letters, digits, underscores and hyphens.");
+                    }
+                    vector_query.cut_prefix = param_kv[1] + ":";
+                    continue;
+                }
                 if(param_kv.size() != 2) {
                     return Option<bool>(400, "Malformed vector query string.");
                 }
@@ -145,6 +155,9 @@ Option<bool> VectorQueryOps::parse_vector_query_str(const std::string& vector_qu
                     vector_query.query_doc_given = true;
                     vector_query.seq_id = id_op.get();
                 }
+
+                if (param_kv[0] == "cut_by") vector_query.cut_by = param_kv[1];
+                if (param_kv[0] == "cut_tokens") vector_query.cut_tokens = param_kv[1];
 
                 if(param_kv[0] == "k") {
                     if(!StringUtils::is_uint32_t(param_kv[1])) {
@@ -269,6 +282,20 @@ Option<bool> VectorQueryOps::parse_vector_query_str(const std::string& vector_qu
                         vector_query.query_weights.push_back(std::stof(w));
                     }
                 }
+            }
+
+            if (vector_query.cut_tokens.empty() != vector_query.cut_prefix.empty() ||
+                (!vector_query.cut_tokens.empty() && vector_query.cut_by.empty())) {
+                return Option<bool>(400, "Use `cut_tokens` and `cut_prefix` together with `cut_by`.");
+            }
+            if (!vector_query.cut_by.empty() && (vector_query.values.empty() || vector_query.k == 0)) {
+                return Option<bool>(400, "`cut_by` needs a vector and a `k` above 0");
+            }
+            if (!vector_query.cut_by.empty() && vector_query.flat_search_cutoff > 0) {
+                return Option<bool>(400, "`cut_by` requires a zero `flat_search_cutoff`.");
+            }
+            if (!vector_query.cut_by.empty() && (vector_query.query_doc_given || allow_empty_query)) {
+                return Option<bool>(400, "`cut_by` is not supported for id queries or vector sorts.");
             }
 
             if(vector_query.queries.size() != vector_query.query_weights.size() && !vector_query.query_weights.empty()) {

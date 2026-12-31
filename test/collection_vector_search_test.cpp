@@ -218,6 +218,100 @@ TEST_F(CollectionVectorTest, IdenticalVectorsT3SharedPointLifecycle) {
     EXPECT_EQ("new", result["hits"][0]["document"]["id"]);
 }
 
+TEST_F(CollectionVectorTest, NeighbourCutMatchesTwoSearches) {
+    auto schema = R"({"name":"cards","fields":[
+        {"name":"vec","type":"float[]","num_dim":4},
+        {"name":"name","type":"string","facet":true},
+        {"name":"group","type":"string","facet":true},
+        {"name":"variant_count","type":"int32","optional":true},
+        {"name":"stock_sizes","type":"string[]","facet":true}]})"_json;
+    auto coll = collectionManager.create_collection(schema).get();
+    std::vector<std::string> records;
+    for (size_t i = 0; i < 300; ++i) {
+        // Four products at each distance. Both bounds fall inside a tie.
+        float similarity = 0.99f - 0.01f * (i / 4);
+        nlohmann::json card = {{"id", std::to_string(i)}, {"name", i % 7 ? "coat" : "shirt"},
+            {"group", std::to_string(i / 2)}, {"stock_sizes", {"se_b:S", "se_b:M"}},
+            {"vec", {similarity, std::sqrt(1 - similarity * similarity), 0, 0}}};
+        if (i % 4) card["variant_count"] = i % 4 == 1 ? 0 : 7;
+        if (i % 4 == 2) card["stock_sizes"] = {"se:S", "se:M", "se_b:L", "se_2-a:S", "se_2-a:M"};
+        records.push_back(card.dump());
+    }
+    nlohmann::json document;
+    ASSERT_TRUE(coll->add_many(records, document)["success"].get<bool>());
+    const std::string query = "vec:([1,0,0,0],k:100,ef:300,flat_search_cutoff:0";
+    auto first = vector_search("cards", query + ")");
+    ASSERT_EQ(100, first["hits"].size());
+    ASSERT_FALSE(first.contains("neighbour_cut"));
+    auto facets = coll->_get_index()->_get_facet_index();
+    for (bool dropped : {false, true}) {
+        if (dropped) facets->check_for_high_cardinality("stock_sizes", 20000);
+        ASSERT_EQ(!dropped, facets->has_value_index("stock_sizes"));
+        for (const std::string prefix : {"", "se", "se_2-a"}) {
+            bool stock = !prefix.empty();
+            // Each four contribute 1 + 1 + (2 in stock or 7 in all) + 7.
+            size_t edge = stock ? 36 : 26;
+            double distance = first["hits"][edge]["vector_distance"];
+            double bound = std::floor((distance + 1e-6) * 1e6 + 0.5) / 1e6;
+            auto bounded = query + ",distance_threshold:" + std::to_string(bound) + ")";
+            auto cut = query + ",cut_by:variant_count" + (stock ? ",cut_tokens:stock_sizes,cut_prefix:" + prefix : "") + ")";
+            for (bool hybrid : {false, true}) for (bool grouped : {false, true}) {
+                std::map<std::string, std::string> params = {
+                    {"facet_by", "name,stock_sizes(prefix:`se:`)"}, {"exclude_fields", "search_time_ms"}};
+                if (hybrid) {
+                    params["q"] = "shirt";
+                    params["query_by"] = "name";
+                    params["rerank_hybrid_matches"] = "true";
+                }
+                if (grouped) { params["group_by"] = "group"; params["group_limit"] = "1"; }
+                auto expected = vector_search("cards", bounded, params);
+                auto actual = vector_search("cards", cut, params);
+                ASSERT_TRUE(actual.contains("neighbour_cut"));
+                ASSERT_EQ(bound, actual["neighbour_cut"]["distance"]);
+                actual.erase("neighbour_cut");
+                if (!hybrid && !grouped) ASSERT_EQ(stock ? 40 : 28, actual["found"]);
+                ASSERT_EQ(expected, actual);
+            }
+        }
+    }
+}
+
+TEST_F(CollectionVectorTest, NeighbourCutNoBoundAndValidation) {
+    auto schema = R"({"name":"small","fields":[
+        {"name":"vec","type":"float[]","num_dim":4},
+        {"name":"units","type":"int64"},
+        {"name":"label","type":"string"}, {"name":"tags","type":"string[]","facet":true,"optional":true}]})"_json;
+    auto coll = collectionManager.create_collection(schema).get();
+    ASSERT_TRUE(coll->add(R"({"vec":[1,0,0,0],"units":2,"label":"one"})").ok());
+    ASSERT_TRUE(coll->add(R"({"vec":[0,1,0,0],"units":8,"label":"two"})").ok());
+    const std::string query = "vec:([1,0,0,0],";
+    for (const std::string options : {"k:20", "k:5,distance_threshold:0.1"}) {
+        std::map<std::string, std::string> params = {{"exclude_fields", "search_time_ms"}};
+        auto expected = vector_search("small", query + options + ")", params);
+        auto actual = vector_search("small", query + options + ",cut_by:units)", params);
+        ASSERT_TRUE(actual.contains("neighbour_cut"));
+        EXPECT_TRUE(actual["neighbour_cut"].is_null());
+        actual.erase("neighbour_cut");
+        EXPECT_EQ(expected, actual);
+    }
+    for (const std::string bad : {"vec:([],k:5,cut_by:units)", "vec:([1,0,0,0],cut_by:units)",
+                                  "vec:([1,0,0,0],k:0,cut_by:units)",
+                                  "cut_by:label", "cut_by:missing", "cut_by:units,flat_search_cutoff:1",
+                                  "cut_by:units,cut_tokens:label,cut_prefix:se", "cut_by:units,cut_prefix:se",
+                                  "cut_tokens:label,cut_prefix:se", "cut_by:units,cut_tokens:tags,cut_prefix:x y",
+                                  "cut_by:units,cut_tokens:tags,cut_prefix:x:y", "cut_by:units,cut_tokens:tags,cut_prefix:x,y"}) {
+        std::map<std::string, std::string> params = {{"collection", "small"}, {"q", "*"},
+            {"vector_query", bad.rfind("vec:", 0) == 0 ? bad : query + "k:5," + bad + ")"}};
+        std::string response;
+        nlohmann::json embedded;
+        auto result = collectionManager.do_search(params, embedded, response, 0);
+        ASSERT_FALSE(result.ok()) << bad;
+        EXPECT_EQ(400, result.code()) << bad;
+        if (bad.rfind("vec:", 0) == 0) EXPECT_EQ("`cut_by` needs a vector and a `k` above 0", result.error());
+        if (bad.find("tags") != std::string::npos) EXPECT_NE(std::string::npos, result.error().find("cut_prefix"));
+    }
+}
+
 TEST_F(CollectionVectorTest, FilteredHybridMaterializationPreservesHnswAdmission) {
     auto schema = R"({
         "name": "filtered_hybrid",

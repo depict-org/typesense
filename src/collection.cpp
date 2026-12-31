@@ -3836,6 +3836,10 @@ Option<nlohmann::json> Collection::search(collection_search_args_t& coll_args,
         result["facet_counts"].push_back(facet_result);
     }
 
+    if (!vector_query.cut_by.empty()) {
+        result["neighbour_cut"] = vector_query.neighbour_cut
+            ? nlohmann::json{{"distance", *vector_query.neighbour_cut}} : nlohmann::json(nullptr);
+    }
     result["search_cutoff"] = search_cutoff;
 
     result["request_params"] = nlohmann::json::object();
@@ -8794,6 +8798,21 @@ Option<bool> Collection::parse_and_validate_vector_query(const std::string& vect
 
     if(!vector_field_it.value().index) {
         return Option<bool>(400, "Field `" + vector_query.field_name + "` is marked as a non-indexed field in the schema.");
+    }
+
+    if (!vector_query.cut_by.empty()) {
+        auto count = search_schema.find(vector_query.cut_by);
+        if (count == search_schema.end() || !count.value().index || !count.value().sort ||
+            !count.value().is_integer() || count.value().is_array()) {
+            return Option<bool>(400, "`cut_by` must name a sortable integer field.");
+        }
+        if (!vector_query.cut_tokens.empty()) {
+            auto tokens = search_schema.find(vector_query.cut_tokens);
+            if (tokens == search_schema.end() || !tokens.value().index || !tokens.value().facet ||
+                !tokens.value().is_string()) {
+                return Option<bool>(400, "`cut_tokens` must name a string facet.");
+            }
+        }
     }
 
     if(!vector_query.queries.empty()) {
