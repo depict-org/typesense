@@ -3524,9 +3524,10 @@ void process_results_bruteforce(filter_result_iterator_t* filter_result_iterator
     thread_local size_t testing_hnsw_unmaterialized_filter_entries = 0;
 #endif
 
-void process_results_hnsw_index(filter_result_iterator_t* filter_result_iterator, const vector_query_t& vector_query,
-                               hnsw_index_t* field_vector_index, VectorFilterFunctor& filterFunctor, size_t k,
-                                std::vector<std::pair<float, single_filter_result_t>>& dist_results, bool is_wildcard_non_phrase_query = false) {
+void Index::process_results_hnsw_index(filter_result_iterator_t* filter_result_iterator, const vector_query_t& vector_query,
+                                        hnsw_index_t* field_vector_index, VectorFilterFunctor& filterFunctor, size_t k,
+                                        std::vector<std::pair<float, single_filter_result_t>>& dist_results,
+                                        bool is_wildcard_non_phrase_query) const {
 
 #ifdef TEST_BUILD
     if (filter_result_iterator->is_filter_provided()) {
@@ -3544,6 +3545,46 @@ void process_results_hnsw_index(filter_result_iterator_t* filter_result_iterator
         pairs = field_vector_index->search(normalized_q.data(), k, vector_query.ef, filterFunctor);
     } else {
         pairs = field_vector_index->search(vector_query.values.data(), k, vector_query.ef, filterFunctor);
+    }
+
+    if (!vector_query.cut_by.empty() && !pairs.empty()) {
+        // HNSW returns the nearest documents first. Cosine roundoff can put a negative distance first.
+        auto distance = [&](const auto& pair) {
+            return field_vector_index->distance_type == cosine ? std::abs(pair.first) : pair.first;
+        };
+        if (field_vector_index->distance_type == cosine && pairs.front().first < 0) {
+            std::sort(pairs.begin(), pairs.end(), [&](const auto& a, const auto& b) { return distance(a) < distance(b); });
+        }
+        const auto& variants = *sort_index.at(vector_query.cut_by);
+        std::map<uint32_t, size_t> counts;
+        if (!vector_query.cut_tokens.empty()) {
+            for (const auto& pair : pairs) {
+                if (distance(pair) > vector_query.distance_threshold) break;
+                counts.emplace(pair.second, 0);
+            }
+            facet_index_v4->count_prefix(vector_query.cut_tokens, vector_query.cut_prefix, counts);
+        }
+
+        size_t total = 0;
+        for (const auto& pair : pairs) {
+            if (distance(pair) > vector_query.distance_threshold) break;
+            auto id = pair.second;
+            size_t count = counts.empty() ? 0 : counts.at(id);
+            if (!count) {
+                auto value = variants.find(id);
+                count = value != variants.end() && value->second > 0 ? value->second : 1;
+            }
+            total += count;
+            if (total >= k) {
+                // Round in double as on the client, then compare as a float like distance_threshold.
+                double bound = std::floor((double(distance(pair)) + 1e-6) * 1e6 + 0.5) / 1e6;
+                vector_query.neighbour_cut = std::min(bound, double(vector_query.distance_threshold));
+                auto end = std::upper_bound(pairs.begin(), pairs.end(), float(*vector_query.neighbour_cut),
+                                            [&](float limit, const auto& item) { return limit < distance(item); });
+                pairs.erase(end, pairs.end());
+                break;
+            }
+        }
     }
 
     std::sort(pairs.begin(), pairs.end(), [](auto& x, auto& y) {

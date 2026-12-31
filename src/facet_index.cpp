@@ -58,6 +58,48 @@ std::vector<uint32_t> facet_index_t::exact_match(const std::string& field_name,
     return matches;
 }
 
+void facet_index_t::count_prefix(const std::string& field_name, const std::string& prefix,
+                                 std::map<uint32_t, size_t>& counts) const {
+    if (counts.empty()) return;
+    const auto& field = facet_field_map.at(field_name);
+    if (field.has_value_index) {
+        // Read only this inventory's size lists, even on products stocked in hundreds of locations.
+        const auto& values = field.fvalue_seq_ids;
+        std::vector<uint32_t> members;
+        for (auto value = values.lower_bound(prefix);
+             value != values.end() && value->first.compare(0, prefix.size(), prefix) == 0; ++value) {
+            auto ids = value->second.seq_ids;
+            if (!ids) continue;
+            // Walk the shorter side of each intersection.
+            if (ids_t::num_ids(ids) < counts.size()) {
+                members.clear();
+                ids_t::uncompress(ids, members);
+                for (auto id : members) {
+                    auto match = counts.find(id);
+                    if (match != counts.end()) ++match->second;
+                }
+            } else {
+                for (auto& [id, count] : counts) count += ids_t::contains(ids, id);
+            }
+        }
+        return;
+    }
+
+    // Sparse or high-cardinality facets retain only the per-document postings.
+    auto matches = prefix_ids(field_name, prefix);
+    std::unordered_set<uint32_t> wanted(matches.begin(), matches.end());
+    auto it = field.seq_id_hashes->new_iterator();
+    std::vector<uint32_t> offsets;
+    for (auto& [id, count] : counts) {
+        it.skip_to(id);
+        if (!it.valid()) break;
+        if (it.id() != id) continue;
+        offsets.clear();
+        posting_list_t::get_offsets(it, offsets);
+        for (auto offset : offsets) count += wanted.count(offset);
+    }
+}
+
 std::vector<uint32_t> facet_index_t::prefix_ids(const std::string& field_name, const std::string& prefix) const {
     std::vector<uint32_t> matches;
     const auto found = facet_field_map.find(field_name);

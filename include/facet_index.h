@@ -147,6 +147,9 @@ public:
 
     size_t get_facet_count(const std::string& field_name);
 
+    void count_prefix(const std::string& field_name, const std::string& prefix,
+                      std::map<uint32_t, size_t>& counts) const;
+
     std::vector<uint32_t> prefix_ids(const std::string& field_name, const std::string& prefix) const;
 
     std::string get_facet_str_val(const std::string& field_name, uint32_t facet_id);
