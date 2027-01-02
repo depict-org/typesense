@@ -1855,6 +1855,37 @@ TEST_F(CollectionSynonymsTest, SynonymPrefixDisabled) {
     ASSERT_EQ(1, res["hits"].size());
 }
 
+TEST_F(CollectionSynonymsTest, SingleWordSynonymUsesOriginalQueryLength) {
+    std::vector<field> fields = {field("title", field_types::STRING, false),
+                                 field("type", field_types::STRING, false),
+                                 field("points", field_types::INT32, false)};
+    auto coll = collectionManager.create_collection("animals", 1, fields, "points").get();
+    coll->set_synonym_sets({"index"});
+
+    auto check = [&](const std::string& query, const std::string& alias, const std::string& longer,
+                     size_t num_words) {
+        nlohmann::json synonym = {{"id", alias}, {"synonyms", {query, alias, longer}}};
+        ASSERT_TRUE(manager.upsert_synonym_item("index", synonym).ok());
+        nlohmann::json direct = {{"id", query}, {"title", query}, {"type", query}, {"points", 1}};
+        nlohmann::json indirect = {{"id", alias}, {"title", "animal"}, {"type", alias}, {"points", 1}};
+        ASSERT_TRUE(coll->add(direct.dump()).ok());
+        ASSERT_TRUE(coll->add(indirect.dump()).ok());
+
+        auto res = coll->search(query, {"title", "type"}, "", {}, {}, {0}, 10, 1, FREQUENCY, {false}, 0).get();
+        ASSERT_EQ(2, res["hits"].size());
+        EXPECT_EQ(query, res["hits"][0]["document"]["id"].get<std::string>());
+        EXPECT_EQ(alias, res["hits"][1]["document"]["id"].get<std::string>());
+        for(const auto& hit : res["hits"]) {
+            auto score = std::stoull(hit["text_match_info"]["best_field_score"].get<std::string>());
+            EXPECT_EQ(num_words, score >> 40);
+        }
+    };
+
+    check("dog", "hound", "domestic canine", 1);
+    check("sea bird", "gull", "coastal flying bird", 2);
+    collectionManager.drop_collection("animals");
+}
+
 TEST_F(CollectionSynonymsTest, SynonymMatchShouldNotOutrankCloserDirectMatch) {
     Collection *coll1;
 
