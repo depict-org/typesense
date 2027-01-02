@@ -7442,8 +7442,8 @@ int64_t Index::score_results2(const std::vector<sort_by> & sort_fields, const ui
                 prioritize_exact_match && single_exact_query_token &&
                 posting_list_t::is_single_token_verbatim_match(posting_lists[0], field_is_array)
         );
-        size_t words_present = (num_query_tokens == 1 && is_synonym_query) ? syn_orig_num_tokens : 1;
-        size_t distance = (num_query_tokens == 1 && is_synonym_query) ? syn_orig_num_tokens-1 : 0;
+        size_t words_present = (num_query_tokens == 1 && is_synonym_query) ? orig_num_tokens : 1;
+        size_t distance = (num_query_tokens == 1 && is_synonym_query) ? orig_num_tokens - 1 : 0;
         size_t max_offset = prioritize_token_position ? posting_list_t::get_last_offset(posting_lists[0],
                                                                                         field_is_array) : 255;
         uint8_t synonym_score = (is_synonym_query && demote_synonym_match) ? 0 : 1;
